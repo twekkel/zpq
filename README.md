@@ -87,4 +87,6 @@ make test
 
 ## License
 
-This project is open source and available under the [The Unlicense](LICENSE) (Public Domain).
+zpq's own code (`zpq.cpp`, `Makefile`, `README.md`) is released into the public domain under [The Unlicense](LICENSE). The bundled third-party components keep their own licenses; see [LICENSE](LICENSE) for the details.
+
+Because libzpaq's WBPE filter is GPL-3 and enabled by default (`#define GPL` in `lib/libzpaq.cpp`), a binary built from these sources is a combined work that must be distributed under GPL-3. Commenting out that line builds without WBPE, leaving only public domain and Apache-2.0 code, at the cost of the WBPE filter option (`F=2` in a method string).

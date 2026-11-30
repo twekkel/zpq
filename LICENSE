@@ -1,0 +1,68 @@
+zpq - a libzpaq based compressor (no archiving)
+
+This file covers the code written for zpq itself. The third-party components
+bundled under lib/ keep their own licenses and are NOT covered by the public
+domain dedication in section 1; see section 2.
+
+
+1. zpq's own code
+
+The files zpq.cpp, Makefile, README.md, .gitignore and this LICENSE file are
+released into the public domain:
+
+This is free and unencumbered software released into the public domain.
+
+Anyone is free to copy, modify, publish, use, compile, sell, or
+distribute this software, either in source code form or as a compiled
+binary, for any purpose, commercial or non-commercial, and by any
+means.
+
+In jurisdictions that recognize copyright laws, the author or authors
+of this software dedicate any and all copyright interest in the
+software to the public domain. We make this dedication for the benefit
+of the public at large and to the detriment of our heirs and
+successors. We intend this dedication to be an overt act of
+relinquishment in perpetuity of all present and future rights to this
+software under copyright law.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+
+For more information, please refer to <https://unlicense.org>
+
+
+2. Third-party components bundled in this repository
+
+  lib/libsais.c, lib/libsais.h, lib/libsais.LICENSE
+      libsais, (C) 2021-2026 Ilya Grebnov. Apache License 2.0 with LLVM
+      Exceptions. Full text: lib/libsais.LICENSE
+
+  lib/libzpaq.h, lib/libzpaq.cpp
+      libzpaq 7.15.10f, (C) Matt Mahoney, public domain, except:
+        - WBPE (class WBPE, enabled by "#define GPL" in lib/libzpaq.cpp):
+          (C) 2011 Dell Inc., written by Matt Mahoney, GPL-3;
+          https://www.gnu.org/licenses/gpl-3.0.html
+        - AES code from libtomcrypt 1.17 (Tom St. Denis), public domain
+        - Salsa20/8 Scrypt code (D. Bernstein), public domain
+        - suffix array construction: originally libdivsufsort (Yuta Mori, MIT),
+          replaced here by libsais (see above)
+
+  lib/liblzma/, lib/7zTypes.h, lib/LzmaLib.h
+      LZMA SDK 26.01, (C) Igor Pavlov, public domain
+
+
+3. What this means for binaries
+
+  With the default configuration ("#define GPL" enabled in lib/libzpaq.cpp) the
+  WBPE filter is compiled in, so a binary built from these sources is a
+  combined work containing GPL-3 code and must be distributed under GPL-3.
+  The zpq code and the public domain / Apache-2.0 parts keep their own terms.
+
+  Commenting out "#define GPL" builds without WBPE: such a binary contains
+  only public domain and Apache-2.0 (with LLVM exception) code and carries no
+  GPL obligation, but the WBPE filter option (F=2 in a method string) is gone.

@@ -12,7 +12,11 @@
 #include "libzpaq.h"
 #pragma GCC diagnostic pop
 
-#define ZPQ_LICENSE      "This is free and unencumbered software released into the public domain."
+#define ZPQ_LICENSE \
+  "zpq is released into the public domain. Third-party code in lib/ keeps\n" \
+  "its own license: libsais is Apache-2.0 with LLVM exceptions, and\n" \
+  "libzpaq's WBPE filter is GPL-3, so binaries built with it are distributed\n" \
+  "under GPL-3. See LICENSE."
 #define ZPQ_VERSION      "0.9.1"
 #define ZPQ_CREDITS \
   "The libzpaq code (lib/libzpaq.*) is by Matt Mahoney, released into\n" \
