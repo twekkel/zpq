@@ -12,6 +12,45 @@
 #include "libzpaq.h"
 #pragma GCC diagnostic pop
 
+/* The libzpaq JIT emits AVX2 instructions for MIX operations with m>=16
+ * (lib/libzpaq.cpp) with no runtime CPU detection of its own, so refuse
+ * to run on machines without AVX2 instead of crashing with SIGILL.
+ * Detection code ported from zpaqf's zpaq.cpp. */
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && !defined(NOJIT)
+  #if defined(_MSC_VER) && !defined(__clang__)
+    #include <intrin.h>
+  #else
+    #include <cpuid.h>
+  #endif
+  #define ZPQ_CHECK_AVX2 1
+#endif
+
+#ifdef ZPQ_CHECK_AVX2
+/* Return true if the CPU and OS support AVX2 */
+static bool detectAVX2() {
+#if defined(_MSC_VER) && !defined(__clang__)
+  int r[4] = {0};
+  __cpuid(r, 0);
+  if (r[0] < 7) return false;
+  __cpuid(r, 1);
+  if (!(unsigned(r[2]) & (1u << 27))) return false;   // OSXSAVE
+  if ((_xgetbv(0) & 6) != 6) return false;            // OS saves YMM
+  __cpuidex(r, 7, 0);
+  return (unsigned(r[1]) & (1u << 5)) != 0;           // AVX2
+#else
+  unsigned a = 0, b = 0, c = 0, d = 0;
+  if (__get_cpuid_max(0, 0) < 7) return false;
+  __cpuid_count(1, 0, a, b, c, d);
+  if (!(c & (1u << 27))) return false;                // OSXSAVE
+  unsigned xa = 0, xd = 0;
+  __asm__(".byte 0x0f,0x01,0xd0" : "=a"(xa), "=d"(xd) : "c"(0)); // xgetbv
+  if ((xa & 6) != 6) return false;                    // OS saves YMM
+  __cpuid_count(7, 0, a, b, c, d);
+  return (b & (1u << 5)) != 0;                        // AVX2
+#endif
+}
+#endif
+
 #define ZPQ_LICENSE \
   "zpq is released into the public domain. Third-party code in lib/ keeps\n" \
   "its own license: libsais is Apache-2.0 with LLVM exceptions, and\n" \
@@ -382,6 +421,14 @@ int main(int argc, char **argv) {
       default:  usage(stderr); return 1;
     }
   }
+
+#ifdef ZPQ_CHECK_AVX2
+  if (!detectAVX2()) {
+    fprintf(stderr, "%s: CPU has no AVX2 support (required by the libzpaq JIT)\n",
+            progname);
+    return 1;
+  }
+#endif
 
   if (!opt.force) {
     bool reading = opt.decompress || opt.list || opt.test;
