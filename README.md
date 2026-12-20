@@ -130,6 +130,13 @@ Each segment ends with a checksum of the uncompressed data, verified by
   supports it, with a software fallback that produces identical digests
   (see Credits). Measured on a Ryzen AI 9 HX 375: SHA-1 465 → 1043 MB/s,
   which speeds up `-m0` store mode ~20% while keeping full checksums.
+- `crc32c` uses the SSE4.2 hardware `crc32` instruction when available
+  (runtime cpuid dispatch, slice-by-8 table fallback); `crc32`/`crc64`
+  use slice-by-8 tables. Checksum speeds on the same machine: xxh64
+  9.2 GB/s, crc32c 5.4 GB/s, crc32 1.4 GB/s, crc64 1.3 GB/s, sha1 1.0
+  GB/s, sha256 1.0 GB/s — so in `-m0` store mode `-H crc32c`/`xxh64`
+  are now faster end-to-end than the default sha1 (1.06s/0.98s vs 1.20s
+  per 256 MiB).
 
 ## Content sniffing
 

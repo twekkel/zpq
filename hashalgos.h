@@ -37,6 +37,12 @@ using libzpaq::HASH_CRC32C;
 using libzpaq::HASH_CRC64;
 using libzpaq::HASH_XXH64;
 
+// zpq-local (branch hash): SSE4.2 hardware CRC-32C (shani.cpp), runtime
+// dispatched; falls back to the slice-by-8 table when unavailable.
+bool zpqHaveSSE42();
+uint32_t zpq_crc32c_hw(uint32_t crc, const uint8_t* p, size_t n);
+inline bool crc32cHw() { static const bool hw = zpqHaveSSE42(); return hw; }
+
 // Digest length in bytes for an algorithm (0 for HASH_NONE/unknown).
 inline int hashDigestLen(int algo) {
   switch (algo) {
@@ -97,33 +103,74 @@ inline void putBE64(uint8_t* out, uint64_t v) {
   for (int i=0; i<8; ++i) out[i]=(uint8_t)(v>>(56-8*i));
 }
 
-// ---- CRC tables (reflected, generated once; magic statics are thread-safe) ----
+// ---- CRC tables, slice-by-8 (8 bytes per step) ----
+// T[0] is the standard reflected table; T[k][i] = (T[k-1][i] >> 8) ^
+// T[0][T[k-1][i] & 0xFF], i.e. the state after byte i followed by k zero
+// bytes. 8-byte step for a reflected CRC of width w: XOR the first w/8
+// bytes into c, then combine table lookups on c's bytes (and, for CRC32,
+// the remaining 4 input bytes directly). Equivalence with the
+// byte-at-a-time recurrence is verified in tests.
 
 struct Crc32Table {
-  uint32_t t[256];
+  uint32_t t[8][256];
   explicit Crc32Table(uint32_t poly) {
     for (int i=0; i<256; ++i) {
       uint32_t c=(uint32_t)i;
       for (int k=0; k<8; ++k) c = (c&1) ? (c>>1)^poly : c>>1;
-      t[i]=c;
+      t[0][i]=c;
     }
+    for (int k=1; k<8; ++k)
+      for (int i=0; i<256; ++i)
+        t[k][i] = (t[k-1][i]>>8) ^ t[0][t[k-1][i]&0xFF];
   }
 };
-inline const uint32_t* crc32Tab()  { static const Crc32Table t(0xEDB88320u); return t.t; }  // IEEE
-inline const uint32_t* crc32cTab() { static const Crc32Table t(0x82F63B78u); return t.t; }  // Castagnoli
+inline const uint32_t (*crc32Tab())[256]  { static const Crc32Table t(0xEDB88320u); return t.t; }  // IEEE
+inline const uint32_t (*crc32cTab())[256] { static const Crc32Table t(0x82F63B78u); return t.t; }  // Castagnoli
 
 struct Crc64Table {
-  uint64_t t[256];
+  uint64_t t[8][256];
   explicit Crc64Table(uint64_t poly) {
     for (int i=0; i<256; ++i) {
       uint64_t c=(uint64_t)i;
       for (int k=0; k<8; ++k) c = (c&1) ? (c>>1)^poly : c>>1;
-      t[i]=c;
+      t[0][i]=c;
     }
+    for (int k=1; k<8; ++k)
+      for (int i=0; i<256; ++i)
+        t[k][i] = (t[k-1][i]>>8) ^ t[0][t[k-1][i]&0xFF];
   }
 };
 // CRC-64/XZ: reflected ECMA-182 polynomial, init/xorout all ones (as in xz).
-inline const uint64_t* crc64Tab() { static const Crc64Table t(0xC96C5795D7870F42ull); return t.t; }
+inline const uint64_t (*crc64Tab())[256] { static const Crc64Table t(0xC96C5795D7870F42ull); return t.t; }
+
+// Slice-by-8 update loops; tails are handled byte-at-a-time with T[0].
+inline uint32_t crc32_slice8(uint32_t c, const uint32_t (*T)[256], const uint8_t* p, size_t n) {
+  while (n >= 8) {
+    uint32_t c4;
+    memcpy(&c4, p, 4);  // little-endian load of p[0..3]
+    c ^= c4;
+    c = T[7][c&0xFF] ^ T[6][(c>>8)&0xFF] ^ T[5][(c>>16)&0xFF] ^ T[4][(c>>24)&0xFF]
+      ^ T[3][p[4]] ^ T[2][p[5]] ^ T[1][p[6]] ^ T[0][p[7]];
+    p += 8; n -= 8;
+  }
+  while (n--)
+    c = T[0][(c ^ *p++)&0xFF] ^ (c>>8);
+  return c;
+}
+
+inline uint64_t crc64_slice8(uint64_t c, const uint64_t (*T)[256], const uint8_t* p, size_t n) {
+  while (n >= 8) {
+    uint64_t c8;
+    memcpy(&c8, p, 8);  // little-endian load of p[0..7]
+    c ^= c8;
+    c = T[7][c&0xFF] ^ T[6][(c>>8)&0xFF] ^ T[5][(c>>16)&0xFF] ^ T[4][(c>>24)&0xFF]
+      ^ T[3][(c>>32)&0xFF] ^ T[2][(c>>40)&0xFF] ^ T[1][(c>>48)&0xFF] ^ T[0][(c>>56)&0xFF];
+    p += 8; n -= 8;
+  }
+  while (n--)
+    c = T[0][(c ^ *p++)&0xFF] ^ (c>>8);
+  return c;
+}
 
 // ---- xxHash64 (seed 0), streaming ----
 
@@ -222,9 +269,9 @@ struct HashVerifier {
   libzpaq::SHA1 sha1;
   libzpaq::SHA256 sha256;
   uint32_t c32;
-  const uint32_t* tab32;
+  const uint32_t (*tab32)[256];
   uint64_t c64;
-  const uint64_t* tab64;
+  const uint64_t (*tab64)[256];
   Xxh64 xxh;
 
   explicit HashVerifier(int a) { reset(a); }
@@ -250,18 +297,18 @@ struct HashVerifier {
       case HASH_SHA256: sha256.write((const char*)p, (int64_t)n); break;
       case HASH_CRC32: case HASH_CRC32C: {
         const uint8_t* b=(const uint8_t*)p;
-        uint32_t c=c32;
-        for (size_t i=0; i<n; ++i) c=tab32[(c^b[i])&0xFF]^(c>>8);
-        c32=c;
+        // zpq-local (branch hash): SSE4.2 hardware CRC-32C when available,
+        // slice-by-8 table otherwise. Both compute the same running state.
+        if (algo==HASH_CRC32C && crc32cHw()) {
+          c32=zpq_crc32c_hw(c32, b, n);
+          break;
+        }
+        c32=crc32_slice8(c32, tab32, b, n);
         break;
       }
-      case HASH_CRC64: {
-        const uint8_t* b=(const uint8_t*)p;
-        uint64_t c=c64;
-        for (size_t i=0; i<n; ++i) c=tab64[(c^b[i])&0xFF]^(c>>8);
-        c64=c;
+      case HASH_CRC64:
+        c64=crc64_slice8(c64, tab64, (const uint8_t*)p, n);
         break;
-      }
       case HASH_XXH64: xxh.update(p, n); break;
       default: break;
     }
