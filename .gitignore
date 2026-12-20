@@ -2,3 +2,4 @@
 /zpq
 *.o
 *.d
+/zpq-noavx2

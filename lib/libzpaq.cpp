@@ -4138,6 +4138,7 @@ int Predictor::assemble_p() {
         {
         int k=0;
         bool acc=false;  // is a partial sum already in xmm0?
+#ifndef NOAVX2  // zpq: NOAVX2 build emits no AVX2 JIT code (SSE/scalar fallback)
         if (cp[3]>=16) {
           for (; k+16<=cp[3]; k+=16) {
             put4a(0xc5fe6f8e, k*4);            // vmovdqu ymm1, [esi+k*4]
@@ -4160,6 +4161,7 @@ int Predictor::assemble_p() {
           put4(0x660ffec1);                    // paddd xmm0, xmm1
           acc=true;
         }
+#endif  // NOAVX2
         for (; k<cp[3]; k+=8) {
           const int tail=cp[3]-k;  // number of elements remaining
 
@@ -4598,6 +4600,7 @@ int Predictor::assemble_p() {
 
         {
         int k=0;
+#ifndef NOAVX2  // zpq: NOAVX2 build emits no AVX2 JIT code (SSE/scalar fallback)
         if (cp[3]>=8) {
           put4(0xc5f96ec1);            // vmovd xmm0, ecx ; err
           put5(0xc4e27d58,0xc0);       // vpbroadcastd ymm0, xmm0 ; err x8
@@ -4620,6 +4623,7 @@ int Predictor::assemble_p() {
           }
           put3(0xc5f877);              // vzeroupper
         }
+#endif  // NOAVX2
         if ( k+4<=cp[3]) {
           if (k==0) {                  // else the AVX2 code built them
             put4(0x660f6ec1);          // movd xmm0, ecx ; err

@@ -16,7 +16,7 @@
  * (lib/libzpaq.cpp) with no runtime CPU detection of its own, so refuse
  * to run on machines without AVX2 instead of crashing with SIGILL.
  * Detection code ported from zpaqf's zpaq.cpp. */
-#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && !defined(NOJIT)
+#if (defined(__x86_64__) || defined(__i386__) || defined(_M_X64) || defined(_M_IX86)) && !defined(NOJIT) && !defined(NOAVX2)
   #if defined(_MSC_VER) && !defined(__clang__)
     #include <intrin.h>
   #else
