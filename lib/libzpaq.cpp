@@ -46,6 +46,13 @@ See libzpaq.h for additional documentation.
 
 #include "LzmaLib.h"
 
+// zpq-local (branch sha-ni): SHA-NI entry point from shani.cpp
+// (public-domain Jeffrey Walton implementation, runtime-dispatched via
+// zpqHaveSHANI). Declared at global scope to match shani.cpp's definition.
+#include <stdint.h>
+void sha1_process_x86(uint32_t state[5], const uint8_t data[], uint32_t length);
+bool zpqHaveSHANI();
+
 namespace libzpaq {
 
 // Read 16 bit little-endian number
@@ -156,6 +163,15 @@ const char* SHA1::result() {
 void SHA1::write(const char* buf, int64_t n) {
   const unsigned char* p=(const unsigned char*) buf;
   for (; n>0 && (U32(len)&511)!=0; --n) put(*p++);
+  // zpq-local (branch sha-ni): SHA-NI fast path, runtime-dispatched; the
+  // digest is identical to the software loop below, which remains as the
+  // fallback for CPUs without SHA extensions.
+  if (zpqHaveSHANI() && n>=64) {
+    const int64_t blocks=n/64;
+    sha1_process_x86((uint32_t*)h, p, (uint32_t)(blocks*64));
+    p+=blocks*64; n-=blocks*64; len+=blocks*512;
+  }
+  else
   for (; n>=64; n-=64) {
     for (int i=0; i<16; ++i)
       w[i]=p[0]<<24|p[1]<<16|p[2]<<8|p[3], p+=4;

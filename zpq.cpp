@@ -62,7 +62,9 @@ static bool detectAVX2() {
   "the public domain (WBPE part: GPL-3, (C) 2011 Dell Inc.). The suffix\n" \
   "array construction is libsais (lib/libsais.*), Apache-2.0 with LLVM\n" \
   "exceptions, (C) 2021-2026 Ilya Grebnov. liblzma (lib/liblzma/) is public\n" \
-  "domain, (C) Igor Pavlov (7-Zip).\n"
+  "domain, (C) Igor Pavlov (7-Zip). SHA-1 is accelerated with public-domain\n" \
+  "SHA-NI code by Jeffrey Walton (lib/sha1-x86.c,\n" \
+  "https://github.com/noloader/SHA-Intrinsics).\n"
 
 /* set while writing to a file, so error() can remove partial output */
 static const char *partial_output = NULL;

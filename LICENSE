@@ -7,7 +7,7 @@ domain dedication in section 1; see section 2.
 
 1. zpq's own code
 
-The files zpq.cpp, Makefile, README.md, .gitignore and this LICENSE file are
+The files zpq.cpp, shani.cpp, Makefile, README.md, .gitignore and this LICENSE file are
 released into the public domain:
 
 This is free and unencumbered software released into the public domain.
@@ -37,6 +37,11 @@ For more information, please refer to <https://unlicense.org>
 
 
 2. Third-party components bundled in this repository
+
+  lib/sha1-x86.c
+      SHA-1 compression function using Intel SHA extensions, written and
+      placed in the public domain by Jeffrey Walton,
+      https://github.com/noloader/SHA-Intrinsics
 
   lib/libsais.c, lib/libsais.h, lib/libsais.LICENSE
       libsais, (C) 2021-2026 Ilya Grebnov. Apache License 2.0 with LLVM

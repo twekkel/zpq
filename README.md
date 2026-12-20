@@ -113,6 +113,7 @@ type, instead of zpaq v7.15's full per-fragment analysis:
 * **LZMA SDK (`lib/liblzma/`):** public domain, (C) 2026 Igor Pavlov (7-Zip project)
 * **WBPE** (in libzpaq): (C) 2011 Dell Inc., written by Matt Mahoney, GPL v3
 * **libsais** (`lib/libsais.*`, replaces libdivsufsort in libzpaq): Apache-2.0 with LLVM exceptions, (C) 2021-2026 Ilya Grebnov - https://github.com/IlyaGrebnov/libsais
+* **SHA-NI acceleration** (`lib/sha1-x86.c`, glue in `shani.cpp`): public domain, (C) Jeffrey Walton - https://github.com/noloader/SHA-Intrinsics — runtime-dispatched via cpuid, software fallback for older CPUs, digests identical
 
 ## License
 
