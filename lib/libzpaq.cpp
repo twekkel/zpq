@@ -5693,10 +5693,14 @@ class LZMA: public libzpaq::Reader {
   int lc,lp,pb,fb;
   bool wpfail;
   
+  size_t n0;   // size of the block as it came (before the filters)
+  bool fail;   // the stream does not fit or does not shrink: the caller stores the block
+
   void CompressLZMA();  // encode to buf
 
 public:
   LZMA(StringBuffer& inbuf, int args[], const unsigned* sap=0);
+  bool failed() const {return fail;}
 
   // return 1 byte of compressed output (overrides Reader)
   int get() {
@@ -5728,6 +5732,8 @@ LZMA::LZMA(StringBuffer& inbuf, int args[], const unsigned* sap):
     n(inbuf.size()),
     rpos(0), wpos(0),level(args[2]/4),dictSize(size_t(1)<<(size_t(args[0]+20))),sout(dictSize),
     lc(args[3]),lp(args[4]),pb(args[5]),fb(args[6]),wpfail(false) {
+  n0=n;
+  fail=false;
   assert(args[0]>=0 && args[0]<=11);
   assert(level>=0  && level<=9);
   assert(lc>=0  && lc<=8);
@@ -5774,7 +5780,11 @@ LZMA::LZMA(StringBuffer& inbuf, int args[], const unsigned* sap):
 // Encode from in to buf until end of input or buf is not empty
 void LZMA::CompressLZMA() {
   size_t propsSize=LZMA_PROPS_SIZE;
-  size_t destLen=dictSize; // should be n
+  // The header is 9 bytes (5 of properties, 4 of size). Header and stream together have to be
+  // smaller than the block: so they fit in the room the decoder has (dictSize is at least
+  // 4096 bytes more than the block), and the block is worth the LZMA. If not, it is stored.
+  if (n0<64) {fail=true; return;}
+  size_t destLen=n0-(LZMA_PROPS_SIZE+4)-1;
   
   sout.write(0, 1); // alloc dictSize
   sout.resize(0);
@@ -5788,7 +5798,7 @@ void LZMA::CompressLZMA() {
   assert(propsSize==LZMA_PROPS_SIZE);
   if (res==SZ_ERROR_MEM) error("LZMA - Memory allocation error");
   else if (res==SZ_ERROR_PARAM) error("LZMA - Incorrect paramater");
-  else if (res==SZ_ERROR_OUTPUT_EOF) error("LZMA - output buffer overflow");
+  else if (res==SZ_ERROR_OUTPUT_EOF) {fail=true; return;}
   else if (res==SZ_ERROR_THREAD) error("LZMA - multithreading error");
   else if (res!=SZ_OK) error("LZMA - error");
   int32_t flen=n;
@@ -8098,6 +8108,21 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   int args[9]={0};
   config=makeConfig(method.c_str(), args);
   assert(n<=(0x100000u<<args[0])-4096);
+  // LZMA: the stream is made now, before the header of the block is written, and on a copy
+  // (E8E9 and WBPE work in place). If it does not fit or does not shrink the block is stored
+  StringBuffer lzin;
+  LZMA* lzma=0;
+  if (args[1]==14) {
+    lzin.write(in->c_str(), n);
+    lzma=new LZMA(lzin, args);
+    if (lzma->failed()) {
+      delete lzma;
+      lzma=0;
+      lzin.reset();
+      method="0"+itos(arg0)+",0";
+      config=makeConfig(method.c_str(), args);
+    }
+  }
   libzpaq::Compressor co;
   co.setOutput(out);
 #ifdef DEBUG
@@ -8122,8 +8147,7 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   }
 #endif
   else if (args[1]==14) {  // LZMA
-    LZMA lzma(*in, args);
-    co.setInput(&lzma);
+    co.setInput(lzma);
     co.compress();
   }
   else {  // compress with e8e9 or no preprocessing
@@ -8143,6 +8167,7 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   co.endSegment(sha1ptr);
 #endif
   co.endBlock();
+  delete lzma;
 }
 
 }  // end namespace libzpaq
