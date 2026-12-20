@@ -107,10 +107,6 @@ type, instead of zpaq v7.15's full per-fragment analysis:
 * **t=1 (text):** ≤5% control bytes → enables the text model
 * **t=0 (binary):** otherwise
 
-The detected type is appended to the method as `,198,<t>,0,255` and printed
-with `-v`. Explicit method strings (containing a comma) are passed through
-unchanged.
-
 ## Credits & Acknowledgments
 * **zpaq / libzpaq:** (C) Matt Mahoney, public domain - https://www.mattmahoney.net/dc/zpaq.html
 * **zpaqf:** fork of zpaq v7.15 by Kaido Orav - https://github.com/kaitz/zpaqf (source of `lib/libzpaq.*`)
@@ -121,5 +117,3 @@ unchanged.
 ## License
 
 zpq's own code (`zpq.cpp`, `Makefile`, `README.md`) is released into the public domain under [The Unlicense](LICENSE). The bundled third-party components keep their own licenses; see [LICENSE](LICENSE) for the details.
-
-Because libzpaq's WBPE filter is GPL-3 and enabled by default (`#define GPL` in `lib/libzpaq.cpp`), a binary built from these sources is a combined work that must be distributed under GPL-3. Commenting out that line builds without WBPE, leaving only public domain and Apache-2.0 code, at the cost of the WBPE filter option (`F=2` in a method string).

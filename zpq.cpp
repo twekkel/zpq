@@ -82,10 +82,14 @@ void error(const char* msg) {
 /* A bare level digit gets the zpaqf default block size appended:
  * 6 for levels >= 2, else 4 (see zpaq.cpp), plus the per-block method
  * args zpaqf's frontend computes adaptively: redundancy R, content type
- * t, special, info. R and info are kept at the values zpaqf computes for
- * text/log data (198 and 255; measured not to affect the model for any
- * R>=128), while t is sniffed from the input by sniff_type():
+ * t, special, info. R is kept at the value zpaqf computes for text/log
+ * data (198; measured not to affect the model for any R>=128), while t
+ * is sniffed from the input by sniff_type():
  * 1 = text, 2 = x86 exe (enables the E8E9 filter), 0 = binary.
+ * info is 255 for text (zpaqf's saturated-counter value) and 0 for
+ * binary/exe: info&255 >= 241 selects libzpaq's GPL WBPE model branches
+ * (libzpaq.cpp digit-method expansion), which compress binary/exe data
+ * 5-13% worse (measured) - keep them off unless the input is text.
  * Levels 0-2 are unaffected (same model branch in libzpaq's digit-method
  * expansion); levels 3-5 improve substantially and match/beat zpaqf's
  * own levels. A full "x..." config or an explicit digit method with
@@ -93,8 +97,8 @@ void error(const char* msg) {
 static const char *norm_method(const char *m, int t) {
   static char buf[24];
   if (m[0] >= '0' && m[0] <= '5' && m[1] == 0) {
-    snprintf(buf, sizeof buf, "%c%c,198,%d,0,255",
-             m[0], m[0] >= '2' ? '6' : '4', t);
+    snprintf(buf, sizeof buf, "%c%c,198,%d,0,%d",
+             m[0], m[0] >= '2' ? '6' : '4', t, t == 1 ? 255 : 0);
     return buf;
   }
   return m;
@@ -394,9 +398,11 @@ static int process(const char *in, const char *out, const char *method_arg) {
     }
   } else {
     const char *method = norm_method(method_arg, t);
-    if (opt.verbose)
+    if (opt.verbose) {
       fprintf(stderr, "%s: content type t=%d (%s)\n", progname, t,
               t == 2 ? "exe" : t == 1 ? "text" : "binary");
+      fprintf(stderr, "%s: method %s\n", progname, method);
+    }
     const char *base = NULL;
     if (in && !opt.noname) {  /* -n: store no name in the archive */
       const char *slash = strrchr(in, '/');
