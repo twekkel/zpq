@@ -15,6 +15,8 @@ Usage: zpq [-cdfhkLlNnqVv] [-m METHOD] [file ...]
   -N, --name         store the original file name in the archive (default)
   -m, --zpaq METHOD  zpaq method: level 0..5 or libzpaq "x..." string
                      (default -m4)
+  -H, --hash ALGO     segment checksum: none, sha1 (default), sha256,
+                     crc32, crc32c, crc64, xxh64
   -q, --quiet        suppress warnings
   -t, --test         test archive integrity (SHA-1)
   -v, --verbose      verbose mode
@@ -96,6 +98,39 @@ make
 make test
 ```
 
+## Segment checksums (-H)
+
+Each segment ends with a checksum of the uncompressed data, verified by
+`zpq -t` and on decompression. `-H` selects the algorithm:
+
+| `-H` | Digest | On-disk marker | Stock zpaq/zpaqf compatible? |
+|---|---|---|---|
+| `sha1` (default) | 20 B | `253` + digest | yes (standard ZPAQ) |
+| `none` | — | `254` | yes (standard ZPAQ) |
+| `crc32` | 4 B | `251` + digest | no (zpq extension) |
+| `crc32c` | 4 B | `250` + digest | no (zpq extension) |
+| `crc64` | 8 B | `249` + digest | no (zpq extension) |
+| `xxh64` | 8 B | `248` + digest | no (zpq extension) |
+| `sha256` | 32 B | `247` + digest | no (zpq extension) |
+
+- The default `sha1` (and `none`) produce **byte-identical archives to
+  previous zpq versions and to stock zpaq** — verified against zpaq 7.15:
+  stock zpaq extracts them correctly, and `zpq -t` verifies stock archives.
+- The other algorithms each use their own unique extension marker
+  (`247`–`251`, numbering down, assigned in `hashalgos.h`) followed by the
+  big-endian digest. Stock tools reject such archives cleanly
+  ("missing end of segment marker"); `zpq` reads them
+  transparently — decompression needs no flag, and `-t` auto-detects the
+  algorithm (retrying once; pass `-H <algo>` with `-t` to skip the retry).
+  `-t` still fails on archives with no checksum.
+- `crc64` is CRC-64/XZ (the variant xz uses); `xxh64` is xxHash64 with
+  seed 0 (the variant zstd uses); `crc32c` is the Castagnoli CRC (SSE4.2
+  instruction set). All digests are stored big-endian.
+- SHA-1 and SHA-256 are hardware-accelerated (SHA-NI) when the CPU
+  supports it, with a software fallback that produces identical digests
+  (see Credits). Measured on a Ryzen AI 9 HX 375: SHA-1 465 → 1043 MB/s,
+  which speeds up `-m0` store mode ~20% while keeping full checksums.
+
 ## Content sniffing
 
 When compressing with a level shorthand (`-m1`..`-m5`), zpq performs quick
@@ -113,6 +148,7 @@ type, instead of zpaq v7.15's full per-fragment analysis:
 * **LZMA SDK (`lib/liblzma/`):** public domain, (C) 2026 Igor Pavlov (7-Zip project)
 * **WBPE** (in libzpaq): (C) 2011 Dell Inc., written by Matt Mahoney, GPL v3
 * **libsais** (`lib/libsais.*`, replaces libdivsufsort in libzpaq): Apache-2.0 with LLVM exceptions, (C) 2021-2026 Ilya Grebnov - https://github.com/IlyaGrebnov/libsais
+* **SHA-NI acceleration** (`lib/sha1-x86.c`, `lib/sha256-x86.c`, glue in `shani.cpp`): public domain, (C) Jeffrey Walton - https://github.com/noloader/SHA-Intrinsics — runtime-dispatched via cpuid, software fallback for older CPUs, digests identical
 
 ## License
 

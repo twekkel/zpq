@@ -12,6 +12,9 @@
 #include "libzpaq.h"
 #pragma GCC diagnostic pop
 
+// zpq-local (branch hash): selectable segment checksums (-H switch)
+#include "hashalgos.h"
+
 /* The libzpaq JIT emits AVX2 instructions for MIX operations with m>=16
  * (lib/libzpaq.cpp) with no runtime CPU detection of its own, so refuse
  * to run on machines without AVX2 instead of crashing with SIGILL.
@@ -62,7 +65,9 @@ static bool detectAVX2() {
   "the public domain (WBPE part: GPL-3, (C) 2011 Dell Inc.). The suffix\n" \
   "array construction is libsais (lib/libsais.*), Apache-2.0 with LLVM\n" \
   "exceptions, (C) 2021-2026 Ilya Grebnov. liblzma (lib/liblzma/) is public\n" \
-  "domain, (C) Igor Pavlov (7-Zip).\n"
+  "domain, (C) Igor Pavlov (7-Zip). SHA-1/SHA-256 are accelerated with\n" \
+  "public-domain SHA-NI code by Jeffrey Walton (lib/sha1-x86.c,\n" \
+  "lib/sha256-x86.c, https://github.com/noloader/SHA-Intrinsics).\n"
 
 /* set while writing to a file, so error() can remove partial output */
 static const char *partial_output = NULL;
@@ -108,6 +113,7 @@ static const char *progname = "zpq";
 
 static struct {
   bool decompress, tostdout, keep, force, list, test, noname, quiet, verbose;
+  int hashAlgo = HASH_SHA1;  // -H switch (branch hash), default sha1
 } opt;
 
 static void warnmsg(const char *fmt, ...) {
@@ -163,6 +169,18 @@ public:
   void write(const char*, int len) { n += (unsigned)len; }
 };
 
+/* zpq-local (branch hash): hashes decompressed output for -t verification,
+ * one segment at a time (reset() between segments). */
+class VerifyWriter: public libzpaq::Writer {
+public:
+  HashVerifier hv;
+  unsigned long long n;
+  explicit VerifyWriter(int algo): hv(algo), n(0) {}
+  void reset(int algo) { hv.reset(algo); n=0; }
+  void put(int c) { const uint8_t b=(uint8_t)c; hv.update(&b, 1); ++n; }
+  void write(const char* buf, int len) { hv.update(buf, (size_t)len); n+=(unsigned)len; }
+};
+
 /* captures a segment string (file name or comment) */
 class NameWriter: public libzpaq::Writer {
   char buf[4096];
@@ -195,6 +213,8 @@ static void usage(FILE *f) {
     "  -V, --version      display version number\n"
     "  -m, --zpaq METHOD  zpaq method: level 0..5 or libzpaq \"x...\" string\n"
     "                     (default -m4)\n"
+    "  -H, --hash ALGO     segment checksum: none, sha1 (default), sha256,\n"
+    "                     crc32, crc32c, crc64, xxh64\n"
     "\n"
     "With no FILE, or when FILE is -, read standard input.\n",
     progname, ZPQ_VERSION, progname);
@@ -265,8 +285,11 @@ static int list_archive(const char *name) {
   return 0;
 }
 
-/* Test one archive: decompress to a counting writer, verify the SHA-1. */
-static int test_archive(const char *name) {
+/* One verification pass over the archive, hashing each segment with
+ * `algo`. Returns 0 = all segments verified, 1 = hard failure (already
+ * reported), 2 = a segment uses a different algorithm (*detected set;
+ * the caller retries with it). zpq-local (branch hash). */
+static int test_pass(const char *name, int algo, int *detected) {
   FILE *fi = stdin;
   if (name) {
     fi = fopen(name, "rb");
@@ -277,30 +300,72 @@ static int test_archive(const char *name) {
   FileReader r(fi);
   libzpaq::Decompresser d;
   d.setInput(&r);
-  CountWriter cw;
-  d.setOutput(&cw);
-  libzpaq::SHA1 sha1;
-  d.setSHA1(&sha1);
-  char sha1result[21];
+  VerifyWriter vw(algo);
+  d.setOutput(&vw);
+  char segend[33];
   int rc = 0;
+  *detected = -1;
   while (d.findBlock()) {
     while (d.findFilename()) {
       d.readComment();
+      vw.reset(algo);
       d.decompress();
-      d.readSegmentEnd(sha1result);
-      if (!sha1result[0]) {
-        fprintf(stderr, "%s: %s: no SHA-1 checksum\n", progname, name ? name : "stdin");
-        rc = 1;
-      } else if (memcmp(sha1result + 1, sha1.result(), 20)) {
-        fprintf(stderr, "%s: %s: SHA-1 mismatch\n", progname, name ? name : "stdin");
-        rc = 1;
+      d.readSegmentEnd(segend);
+      const int segAlgo=(unsigned char)segend[0];
+      if (segAlgo==HASH_NONE) {
+        fprintf(stderr, "%s: %s: no checksum\n", progname, name ? name : "stdin");
+        rc=1;
+      }
+      else if (segAlgo!=algo) {
+        *detected=segAlgo;  // archive uses another algorithm; caller retries
+        rc=2;
+      }
+      else {
+        uint8_t digest[32];
+        const int len=vw.hv.final(digest);
+        if (len!=hashDigestLen(segAlgo) || memcmp(segend+1, digest, len)) {
+          fprintf(stderr, "%s: %s: %s mismatch\n", progname, name ? name : "stdin",
+                  hashName(segAlgo));
+          rc=1;
+        }
       }
     }
   }
   if (fi != stdin) fclose(fi);
-  if (rc == 0 && opt.verbose)
-    fprintf(stderr, "%s:\tOK\n", name ? name : "stdin");
   return rc;
+}
+
+/* Test one archive: decompress and verify each segment's checksum.
+ * The algorithm is stored in the segment end marker, which follows the
+ * segment data, so the first pass hashes with opt.hashAlgo (default
+ * sha1, the stock format) and retries once with the detected algorithm
+ * when the archive uses a different one. zpq-local (branch hash). */
+static int test_archive(const char *name) {
+  int algo=opt.hashAlgo;
+  for (int attempt=0; attempt<2; ++attempt) {
+    int detected=-1;
+    const int rc=test_pass(name, algo, &detected);
+    if (rc!=2) {
+      if (rc==0 && opt.verbose)
+        fprintf(stderr, "%s:\tOK (%s)\n", name ? name : "stdin", hashName(algo));
+      return rc;
+    }
+    if (!name) {  // stdin cannot be rewound for a retry
+      fprintf(stderr, "%s: stdin: checksum is %s; re-run with -H %s\n",
+              progname, hashName(detected), hashName(detected));
+      return 1;
+    }
+    if (attempt==1) {
+      fprintf(stderr, "%s: %s: archive mixes checksum algorithms\n",
+              progname, name);
+      return 1;
+    }
+    algo=detected;
+    if (opt.verbose)
+      fprintf(stderr, "%s: %s: checksum is %s, retrying\n",
+              progname, name, hashName(algo));
+  }
+  return 1;
 }
 
 /* Content sniff for the zpaqf content-type method arg t:
@@ -402,6 +467,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
       fprintf(stderr, "%s: content type t=%d (%s)\n", progname, t,
               t == 2 ? "exe" : t == 1 ? "text" : "binary");
       fprintf(stderr, "%s: method %s\n", progname, method);
+      fprintf(stderr, "%s: checksum %s\n", progname, hashName(opt.hashAlgo));
     }
     const char *base = NULL;
     if (in && !opt.noname) {  /* -n: store no name in the archive */
@@ -414,7 +480,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
                st.st_mode & 07777,
                (long long)st.st_atim.tv_sec, (long)st.st_atim.tv_nsec,
                (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
-    libzpaq::compress(&r, &w, method, base, comment);
+    libzpaq::compress(&r, &w, method, base, comment, opt.hashAlgo);
   }
 
   long long isize = -1;
@@ -465,13 +531,14 @@ int main(int argc, char **argv) {
     {"quiet",      no_argument,       0, 'q'},
     {"verbose",    no_argument,       0, 'v'},
     {"zpaq",       required_argument, 0, 'm'},
+    {"hash",       required_argument, 0, 'H'},
     {"help",       no_argument,       0, 'h'},
     {"version",    no_argument,       0, 'V'},
     {0, 0, 0, 0}
   };
 
   int o;
-  while ((o = getopt_long(argc, argv, "cdfhkLlNnqtVvm:", lopts, NULL)) != -1) {
+  while ((o = getopt_long(argc, argv, "cdfhkLlNnqtVvm:H:", lopts, NULL)) != -1) {
     switch (o) {
       case 'c': opt.tostdout = true;  break;
       case 'd': opt.decompress = true; break;
@@ -488,6 +555,22 @@ int main(int argc, char **argv) {
       case 'v': opt.verbose = true;   break;
       case 'V': printf("%s %s\n", progname, ZPQ_VERSION); return 0;
       case 'm': method_arg = optarg; break;
+      case 'H': {  // zpq-local (branch hash): segment checksum algorithm
+        const char *a = optarg;
+        if (!strcmp(a, "none"))        opt.hashAlgo = HASH_NONE;
+        else if (!strcmp(a, "sha1"))   opt.hashAlgo = HASH_SHA1;
+        else if (!strcmp(a, "sha256")) opt.hashAlgo = HASH_SHA256;
+        else if (!strcmp(a, "crc32"))  opt.hashAlgo = HASH_CRC32;
+        else if (!strcmp(a, "crc32c")) opt.hashAlgo = HASH_CRC32C;
+        else if (!strcmp(a, "crc64"))  opt.hashAlgo = HASH_CRC64;
+        else if (!strcmp(a, "xxh64") || !strcmp(a, "xxhash64")) opt.hashAlgo = HASH_XXH64;
+        else {
+          fprintf(stderr, "%s: unknown hash algorithm '%s' (use none, sha1, sha256, crc32, crc32c, crc64, xxh64)\n",
+                  progname, a);
+          return 1;
+        }
+        break;
+      }
       default:  usage(stderr); return 1;
     }
   }

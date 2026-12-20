@@ -46,6 +46,18 @@ See libzpaq.h for additional documentation.
 
 #include "LzmaLib.h"
 
+// zpq-local (branch hash): selectable segment checksums (HashAlgo enum is
+// in libzpaq.h; implementations in hashalgos.h, included via -I.)
+#include "hashalgos.h"
+
+// zpq-local (branch hash): SHA-NI entry points from shani.cpp (public-domain
+// Jeffrey Walton implementations, runtime-dispatched via zpqHaveSHANI).
+// Declared at global scope to match shani.cpp's definitions.
+#include <stdint.h>
+void sha1_process_x86(uint32_t state[5], const uint8_t data[], uint32_t length);
+void sha256_process_x86(uint32_t state[8], const uint8_t data[], uint32_t length);
+bool zpqHaveSHANI();
+
 namespace libzpaq {
 
 // Read 16 bit little-endian number
@@ -156,6 +168,15 @@ const char* SHA1::result() {
 void SHA1::write(const char* buf, int64_t n) {
   const unsigned char* p=(const unsigned char*) buf;
   for (; n>0 && (U32(len)&511)!=0; --n) put(*p++);
+  // zpq-local (branch hash): SHA-NI fast path, runtime-dispatched; the
+  // digest is identical to the software loop below, which remains as the
+  // fallback for CPUs without SHA extensions.
+  if (zpqHaveSHANI() && n>=64) {
+    const int64_t blocks=n/64;
+    sha1_process_x86((uint32_t*)h, p, (uint32_t)(blocks*64));
+    p+=blocks*64; n-=blocks*64; len+=blocks*512;
+  }
+  else
   for (; n>=64; n-=64) {
     for (int i=0; i<16; ++i)
       w[i]=p[0]<<24|p[1]<<16|p[2]<<8|p[3], p+=4;
@@ -320,6 +341,30 @@ const char* SHA256::result() {
   // return hash prior to clearing state
   init();
   return hbuf;
+}
+
+// zpq-local (branch hash): hash buf[0..n-1]. Mirrors SHA1::write with
+// SHA-NI dispatch (sha256_process_x86); digest identical to the software
+// loop, which remains as fallback. Length is tracked in len0/len1 (bits).
+void SHA256::write(const char* buf, int64_t n) {
+  const unsigned char* p=(const unsigned char*) buf;
+  for (; n>0 && (len0&511)!=0; --n) put(*p++);
+  if (zpqHaveSHANI() && n>=64) {
+    const int64_t blocks=n/64;
+    sha256_process_x86((uint32_t*)s, p, (uint32_t)(blocks*64));
+    p+=blocks*64; n-=blocks*64;
+    const uint64_t nl=(uint64_t)len0+(uint64_t)blocks*512;
+    len0=(unsigned)nl; len1+=(unsigned)(nl>>32);
+  }
+  else
+  for (; n>=64; n-=64) {
+    for (int i=0; i<16; ++i)
+      w[i]=p[0]<<24|p[1]<<16|p[2]<<8|p[3], p+=4;
+    const uint64_t nl=(uint64_t)len0+512;
+    len0=(unsigned)nl; len1+=(unsigned)(nl>>32);
+    process();
+  }
+  for (; n>0; --n) put(*p++);
 }
 
 //////////////////////////// AES /////////////////////////////
@@ -2351,9 +2396,11 @@ bool Decompresser::decompress(int n) {
   return true;
 }
 
-// Read end of block. If a SHA1 checksum is present, write 1 and the
-// 20 byte checksum into sha1string, else write 0 in first byte.
-// If sha1string is 0 then discard it.
+// Read end of block. If a checksum is present, write the HashAlgo value
+// in byte 0 followed by the big-endian digest (hashDigestLen(algo) bytes,
+// buffer must hold 1+32 bytes); else write HASH_NONE in byte 0.
+// zpq-local (branch hash): also parses the unique extension markers
+// (hashalgos.h). If sha1string is 0 then discard it.
 void Decompresser::readSegmentEnd(char* sha1string) {
   assert(state==DATA || state==SEGEND);
 
@@ -2369,17 +2416,27 @@ void Decompresser::readSegmentEnd(char* sha1string) {
 
   // Read checksum
   if (c==254) {
-    if (sha1string) sha1string[0]=0;  // no checksum
+    if (sha1string) sha1string[0]=HASH_NONE;  // no checksum
   }
   else if (c==253) {
-    if (sha1string) sha1string[0]=1;
+    if (sha1string) sha1string[0]=HASH_SHA1;
     for (int i=1; i<=20; ++i) {
       c=dec.get();
       if (sha1string) sha1string[i]=c;
     }
   }
-  else
-    error("missing end of segment marker");
+  else {
+    // zpq-local (branch hash): unique extension marker per algorithm
+    const int algo=hashAlgoFromMarker(c);
+    if (algo<0)
+      error("missing end of segment marker");
+    const int len=hashDigestLen(algo);
+    if (sha1string) sha1string[0]=algo;
+    for (int i=1; i<=len; ++i) {
+      c=dec.get();
+      if (sha1string) sha1string[i]=c;
+    }
+  }
 }
 
 /////////////////////////// decompress() //////////////////////
@@ -2954,8 +3011,12 @@ bool Compressor::compress(int n) {
   return true;
 }
 
-// End segment, write sha1string if present
-void Compressor::endSegment(const char* sha1string) {
+// End segment, write checksum if present.
+// zpq-local (branch hash): algo is a HashAlgo value, digest points to
+// hashDigestLen(algo) big-endian bytes. HASH_SHA1 writes the stock
+// marker 253 + 20 bytes, HASH_NONE (or a NULL digest) writes 254, other
+// algorithms write their unique extension marker (hashalgos.h) + digest.
+void Compressor::endSegment(int algo, const char* digest) {
   if (state==SEG1)
     postProcess();
   assert(state==SEG2);
@@ -2968,13 +3029,22 @@ void Compressor::endSegment(const char* sha1string) {
   enc.out->put(0);
   enc.out->put(0);
   enc.out->put(0);
-  if (sha1string) {
+  if (algo==HASH_SHA1 && digest) {
     enc.out->put(253);
     for (int i=0; i<20; ++i)
-      enc.out->put(sha1string[i]);
+      enc.out->put(digest[i]);
   }
-  else
+  else if (algo==HASH_NONE || !digest)
     enc.out->put(254);
+  else {
+    const int marker=hashMarker(algo);
+    if (marker==0)
+      error("unknown checksum algorithm");
+    enc.out->put(marker);
+    const int len=hashDigestLen(algo);
+    for (int i=0; i<len; ++i)
+      enc.out->put(digest[i]);
+  }
   state=BLOCK2;
 }
 
@@ -3017,7 +3087,7 @@ void Compressor::endBlock() {
 /////////////////////////// compress() ///////////////////////
 
 void compress(Reader* in, Writer* out, const char* method,
-              const char* filename, const char* comment, bool dosha1) {
+              const char* filename, const char* comment, int hashAlgo) {
 
   // Get block size
   int bs=4;
@@ -3034,7 +3104,7 @@ void compress(Reader* in, Writer* out, const char* method,
   int n=0;
   while (in && (n=in->read((char*)sb.data(), bs))>0) {
     sb.resize(n);
-    compressBlock(&sb, out, method, filename, comment, dosha1);
+    compressBlock(&sb, out, method, filename, comment, hashAlgo);
     filename=0;
     comment=0;
     sb.resize(0);
@@ -7670,7 +7740,7 @@ std::string makeConfig(const char* method, int args[]) {
 // as a decimal string, plus " jDC\x01" for a journaling method (method[0]
 // is not 's'). Write the generated method to methodOut if not 0.
 void compressBlock(StringBuffer* in, Writer* out, const char* method_,
-                   const char* filename, const char* comment, bool dosha1) {
+                   const char* filename, const char* comment, int hashAlgo) {
   assert(in);
   assert(out);
   assert(method_);
@@ -7700,16 +7770,23 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   }
 
   // Get hash of input
+  // zpq-local (branch hash): selectable checksum algorithm. DEBUG builds
+  // keep the original SHA-1 self-test (pre/post-processing inverse check).
+#ifdef DEBUG
   libzpaq::SHA1 sha1;
   const char* sha1ptr=0;
-#ifdef DEBUG
-  if (true) {
+  const int effectiveAlgo=HASH_SHA1;
+  sha1.write(in->c_str(), n);
+  sha1ptr=sha1.result();
 #else
-  if (dosha1) {
-#endif
-    sha1.write(in->c_str(), n);
-    sha1ptr=sha1.result();
+  const int effectiveAlgo=hashAlgo;
+  uint8_t digest[32];
+  const char* digestPtr=0;
+  if (effectiveAlgo!=HASH_NONE) {
+    hashBlock(effectiveAlgo, (const uint8_t*)in->c_str(), n, digest);
+    digestPtr=(const char*)digest;
   }
+#endif
 
   // Expand default methods
   if (isdigit(method[0])) {
@@ -8158,13 +8235,14 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   }
 #ifdef DEBUG  // verify pre-post processing are inverses
   int64_t outsize;
-  const char* sha1result=co.endSegmentChecksum(&outsize, dosha1);
+  const char* sha1result=co.endSegmentChecksum(&outsize, true);
   assert(sha1result);
   assert(sha1ptr);
   if (memcmp(sha1result, sha1ptr, 20)!=0)
     error("Pre/post-processor test failed");
 #else
-  co.endSegment(sha1ptr);
+  // zpq-local (branch hash): write the selected checksum algorithm
+  co.endSegment(effectiveAlgo, digestPtr);
 #endif
   co.endBlock();
   delete lzma;

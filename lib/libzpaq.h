@@ -364,7 +364,7 @@ order):
   libzpaq::SHA1 sha1;                    // to verify output hashes
   double memory;                         // bytes required to decompress
   Out filename, comment;
-  char sha1out[21];
+  char sha1out[33];                     // zpq-local: {algo, digest[32]}
   d.setInput(&in);
   while (d.findBlock(&memory)) {         // default is NULL
     while (d.findFilename(&filename)) {  // default is NULL
@@ -372,8 +372,8 @@ order):
       d.setOutput(&out);                 // if omitted or NULL, discard output
       d.setSHA1(&sha1);                  // optional
       while (d.decompress(1000));        // bytes to decode, default is all
-      d.readSegmentEnd(sha1out);         // {0} or {1,hash[20]}
-      if (sha1out[0]==1 && memcmp(sha1.result(), sha1out+1, 20))
+      d.readSegmentEnd(sha1out);         // {algo, digest[]} or {HASH_NONE}
+      if (sha1out[0]==HASH_SHA1 && memcmp(sha1.result(), sha1out+1, 20))
         error("checksum error");
     }
   }
@@ -441,7 +441,7 @@ input size is not known.
       c.startSegment("filename", "comment");  // default NULL = empty
       c.setInput(&in);
       while (c.compress(1000));     // bytes to compress, default -1 = all
-      c.endSegment(sha1.result());  // default NULL = don't save checksum
+      c.endSegment(HASH_SHA1, sha1.result());  // zpq-local: algo, digest
     }
     c.endBlock();
   }
@@ -468,8 +468,10 @@ returns EOF (-1), whichever comes first, and return true if there is
 more data to decompress. If the argument is omitted or -1, then it will
 read to EOF and return false.
 
-endSegment() writes a provided SHA-1 cryptographic hash checksum of the
-input segment before any preprocessing. It may be omitted.
+endSegment() writes a provided checksum of the input segment before any
+preprocessing (zpq-local branch hash: algorithm selected by the HashAlgo
+argument, default HASH_NONE = omitted). With HASH_SHA1 it writes the
+stock SHA-1 cryptographic hash checksum. It may be omitted.
 
 
 ZPAQL
@@ -843,6 +845,16 @@ Use at your own risk.
 
 namespace libzpaq {
 
+// zpq-local extension (branch hash): segment checksum algorithm selector.
+// HASH_SHA1 and HASH_NONE keep the stock ZPAQ markers 253/254; the other
+// algorithms use unique extension markers 247-251 (assigned in hashalgos.h
+// via hashMarker()), which stock tools reject with
+// "missing end of segment marker".
+enum HashAlgo {
+  HASH_NONE=0, HASH_SHA1=1, HASH_SHA256=2,
+  HASH_CRC32=3, HASH_CRC32C=4, HASH_CRC64=5, HASH_XXH64=6
+};
+
 // 1, 2, 4, 8 byte unsigned integers
 typedef uint8_t U8;
 typedef uint16_t U16;
@@ -965,6 +977,7 @@ public:
     if (!(len0+=8)) ++len1;
     if ((len0&511)==0) process();
   }
+  void write(const char* buf, int64_t n);  // zpq-local (branch hash): hash buf[0..n-1], SHA-NI dispatched
   double size() const {return len0/8+len1*536870912.0;} // size in bytes
   uint64_t usize() const {return len0/8+(U64(len1)<<29);} //size in bytes
   const char* result();  // get hash and reset
@@ -1252,6 +1265,9 @@ public:
   void setSHA1(SHA1* sha1ptr) {pp.setSHA1(sha1ptr);}
   bool decompress(int n = -1);  // n bytes, -1=all, return true until done
   bool pcomp(Writer* out2) {return pp.z.write(out2, true);}
+  // zpq-local (branch hash): on return, byte 0 is the HashAlgo value and
+  // the following hashDigestLen(algo) bytes are the big-endian digest
+  // (buffer must hold 1+32 bytes); HASH_NONE means no checksum.
   void readSegmentEnd(char* sha1string = 0);
   int stat(int x) {return dec.stat(x);}
   int buffered() {return dec.buffered();}
@@ -1357,7 +1373,11 @@ public:
   void setInput(Reader* i) {in=i;}
   void postProcess(const char* pcomp = 0, int len = 0);  // byte code
   bool compress(int n = -1);  // n bytes, -1=all, return true until done
-  void endSegment(const char* sha1string = 0);
+  // zpq-local (branch hash): algo is a HashAlgo value, digest points to
+  // hashDigestLen(algo) big-endian bytes (see hashalgos.h). HASH_SHA1
+  // writes the stock marker 253 + 20 bytes, HASH_NONE writes 254, other
+  // algorithms write their unique extension marker (247-251) + digest.
+  void endSegment(int algo=HASH_NONE, const char* digest=0);
   char* endSegmentChecksum(int64_t* size = 0, bool dosha1=true);
   int64_t getSize() {return sha1.usize();}
   const char* getChecksum() {return sha1.result();}
@@ -1500,13 +1520,14 @@ public:
 
 // Compress in to out in multiple blocks. Default method is "14,128,0"
 // Default filename is "". Comment is appended to input size.
-// dosha1 means save the SHA-1 checksum.
+// zpq-local (branch hash): hashAlgo is a HashAlgo value selecting the
+// segment checksum (default HASH_SHA1 = stock ZPAQ format).
 void compress(Reader* in, Writer* out, const char* method,
-     const char* filename=0, const char* comment=0, bool dosha1=true);
+     const char* filename=0, const char* comment=0, int hashAlgo=HASH_SHA1);
 
 // Same as compress() but output is 1 block, ignoring block size parameter.
 void compressBlock(StringBuffer* in, Writer* out, const char* method,
-     const char* filename=0, const char* comment=0, bool dosha1=true);
+     const char* filename=0, const char* comment=0, int hashAlgo=HASH_SHA1);
 
 }  // namespace libzpaq
 //

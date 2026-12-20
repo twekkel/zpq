@@ -2,7 +2,7 @@ CXX     ?= g++
 CC      ?= cc
 LIB      = lib
 WARN      = -Wall -Wextra
-CXXFLAGS  = -O3 -march=native -flto=auto -Wno-stringop-overflow -Dunix -I$(LIB)
+CXXFLAGS  = -O3 -march=native -flto=auto -Wno-stringop-overflow -Dunix -I. -I$(LIB)
 CFLAGS    = -O3 -flto=auto -DZ7_ST
 LZMA_C    = Alloc CpuArch LzFind LzFindOpt LzmaDec LzmaEnc LzmaLib
 LZMA_O    = $(LZMA_C:=.o)
@@ -31,17 +31,21 @@ BINDIR ?= $(PREFIX)/bin
 
 all: $(TARGET)
 
-$(TARGET): zpq.cpp $(LIBZPAQ_O) libsais.o $(LZMA_O) $(LIB_H)
-	$(CXX) $(CXXFLAGS) $(WARN) -o $@ zpq.cpp $(LIBZPAQ_O) libsais.o $(LZMA_O)
+$(TARGET): zpq.cpp hashalgos.h $(LIBZPAQ_O) libsais.o shani.o $(LZMA_O) $(LIB_H)
+	$(CXX) $(CXXFLAGS) $(WARN) -o $@ zpq.cpp $(LIBZPAQ_O) libsais.o shani.o $(LZMA_O)
 
-libzpaq.o: $(LIB)/libzpaq.cpp $(LIB)/libzpaq.h $(LIB)/libsais.h
+libzpaq.o: $(LIB)/libzpaq.cpp $(LIB)/libzpaq.h $(LIB)/libsais.h hashalgos.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
-libzpaq-noavx2.o: $(LIB)/libzpaq.cpp $(LIB)/libzpaq.h $(LIB)/libsais.h
+libzpaq-noavx2.o: $(LIB)/libzpaq.cpp $(LIB)/libzpaq.h $(LIB)/libsais.h hashalgos.h
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 libsais.o: $(LIB)/libsais.c $(LIB)/libsais.h
 	$(CC) $(CFLAGS) -I$(LIB) -c $< -o $@
+
+# zpq-local (branch hash): SHA-NI glue + vendored public-domain Walton files
+shani.o: shani.cpp $(LIB)/sha1-x86.c $(LIB)/sha256-x86.c
+	$(CXX) $(CXXFLAGS) -c $< -o $@
 
 %.o: $(LIB)/liblzma/%.c $(LIB_H)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -58,4 +62,4 @@ uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/$(TARGET)
 
 clean:
-	rm -f zpq zpq-noavx2 libzpaq.o libzpaq-noavx2.o libsais.o $(LZMA_O)
+	rm -f zpq zpq-noavx2 libzpaq.o libzpaq-noavx2.o libsais.o shani.o $(LZMA_O)
