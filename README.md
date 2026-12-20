@@ -96,6 +96,21 @@ make
 make test
 ```
 
+## Content sniffing
+
+When compressing with a level shorthand (`-m1`..`-m5`), zpq performs quick
+**heuristic content sniffing** on the first 64 KiB of input to pick the model
+type, instead of zpaq v7.15's full per-fragment analysis:
+
+* **t=2 (x86):** E8/E9 call/jmp opcodes with plausible rel32 targets
+  (≥8 hits, ≥0.2% density) → enables the E8E9 transform
+* **t=1 (text):** ≤5% control bytes → enables the text model
+* **t=0 (binary):** otherwise
+
+The detected type is appended to the method as `,198,<t>,0,255` and printed
+with `-v`. Explicit method strings (containing a comma) are passed through
+unchanged.
+
 ## Credits & Acknowledgments
 * **zpaq / libzpaq:** (C) Matt Mahoney, public domain - https://www.mattmahoney.net/dc/zpaq.html
 * **zpaqf:** fork of zpaq v7.15 by Kaido Orav - https://github.com/kaitz/zpaqf (source of `lib/libzpaq.*`)

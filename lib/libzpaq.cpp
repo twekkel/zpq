@@ -7875,12 +7875,12 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
                 for(auto j=0; j<256; j++) {
                     if (m[j]>0)avg=avg+m[j],count++;
                 }
-                int lgo1=lg(avg/count);
+                int lgo1=count?lg(avg/count):0;  // zpq: guard div-by-zero on tiny inputs
                 avg=0, count=0;
                 for(auto j=0; j<0x10000; j++) {
                     if (m2[j]>0)avg=avg+m2[j],count++;
                 }
-                int lgo2=lg(avg/count);
+                int lgo2=count?lg(avg/count):0;  // zpq: guard div-by-zero on tiny inputs
                 if ((lgo1>8 && lgo2>=8) || (lgo1>=8 && lgo1>lgo2*2 && lgo2>6) )
                     doIndirect=true;
                    // printf("Indirect %d %d\n",lgo1,lgo2);

@@ -80,14 +80,21 @@ void error(const char* msg) {
 #define DEF_METHOD "4"
 
 /* A bare level digit gets the zpaqf default block size appended:
- * 6 for levels >= 2, else 4 (see zpaq.cpp). libzpaq expands the digit
- * method per block; a full "x..." config is passed through unchanged. */
-static const char *norm_method(const char *m) {
-  static char buf[3];
+ * 6 for levels >= 2, else 4 (see zpaq.cpp), plus the per-block method
+ * args zpaqf's frontend computes adaptively: redundancy R, content type
+ * t, special, info. R and info are kept at the values zpaqf computes for
+ * text/log data (198 and 255; measured not to affect the model for any
+ * R>=128), while t is sniffed from the input by sniff_type():
+ * 1 = text, 2 = x86 exe (enables the E8E9 filter), 0 = binary.
+ * Levels 0-2 are unaffected (same model branch in libzpaq's digit-method
+ * expansion); levels 3-5 improve substantially and match/beat zpaqf's
+ * own levels. A full "x..." config or an explicit digit method with
+ * args passes through unchanged. */
+static const char *norm_method(const char *m, int t) {
+  static char buf[24];
   if (m[0] >= '0' && m[0] <= '5' && m[1] == 0) {
-    buf[0] = m[0];
-    buf[1] = m[0] >= '2' ? '6' : '4';
-    buf[2] = 0;
+    snprintf(buf, sizeof buf, "%c%c,198,%d,0,255",
+             m[0], m[0] >= '2' ? '6' : '4', t);
     return buf;
   }
   return m;
@@ -111,10 +118,27 @@ static void warnmsg(const char *fmt, ...) {
 
 class FileReader: public libzpaq::Reader {
   FILE *f;
+  const unsigned char *pre;  /* optional replay prefix (sniffed stdin bytes) */
+  size_t plen, ppos;
 public:
-  FileReader(FILE *f_): f(f_) {}
-  int get() { return fgetc(f); }
-  int read(char *buf, int n) { return (int)fread(buf, 1, (size_t)n, f); }
+  FileReader(FILE *f_, const unsigned char *p_ = NULL, size_t n_ = 0)
+    : f(f_), pre(p_), plen(n_), ppos(0) {}
+  int get() {
+    if (ppos < plen) return pre[ppos++];
+    return fgetc(f);
+  }
+  int read(char *buf, int n) {
+    int k = 0;
+    if (ppos < plen) {
+      size_t c = plen - ppos;
+      if (c > (size_t)n) c = (size_t)n;
+      memcpy(buf, pre + ppos, c);
+      ppos += c;
+      k = (int)c;
+      if (k == n) return k;
+    }
+    return k + (int)fread(buf + k, 1, (size_t)(n - k), f);
+  }
 };
 
 class FileWriter: public libzpaq::Writer {
@@ -275,8 +299,37 @@ static int test_archive(const char *name) {
   return rc;
 }
 
+/* Content sniff for the zpaqf content-type method arg t:
+ *   2 = x86 code (E8/E9 call/jmp with plausible rel32 targets),
+ *   1 = text (almost no control bytes; high bytes allowed for UTF-8),
+ *   0 = binary.
+ * Reads up to SNIFF_MAX bytes from fi. Regular files are rewound;
+ * stdin is consumed, so the caller must replay buf[0..*len) through
+ * the reader prefix. */
+#define SNIFF_MAX (64 * 1024)
+static int sniff_type(FILE *fi, unsigned char *buf, size_t *len) {
+  size_t n = fread(buf, 1, SNIFF_MAX, fi);
+  *len = n;
+  if (fi != stdin) rewind(fi);
+  if (n == 0) return 0;
+  size_t exe = 0, ctrl = 0;
+  for (size_t i = 0; i < n; ++i) {
+    unsigned char c = buf[i];
+    if ((c < 32 && c != 9 && c != 10 && c != 13) || c == 127) ++ctrl;
+    if ((c == 0xE8 || c == 0xE9) && i + 5 <= n) {
+      unsigned u = (unsigned)buf[i + 1] | ((unsigned)buf[i + 2] << 8) |
+                   ((unsigned)buf[i + 3] << 16) | ((unsigned)buf[i + 4] << 24);
+      int rel = (int)u;  /* two's complement on gcc/clang */
+      if (rel >= -16777216 && rel <= 16777216) ++exe;  /* |rel32| <= 16 MB */
+    }
+  }
+  if (exe >= 8 && exe * 512 >= n) return 2;
+  if (ctrl * 20 <= n) return 1;  /* <=5% control bytes */
+  return 0;
+}
+
 /* Run one job. Returns 0 ok, 1 failed, 2 output not created. */
-static int process(const char *in, const char *out, const char *method) {
+static int process(const char *in, const char *out, const char *method_arg) {
   FILE *fi = stdin, *fo = stdout;
   if (in) {
     fi = fopen(in, "rb");
@@ -298,7 +351,14 @@ static int process(const char *in, const char *out, const char *method) {
   setvbuf(fi, NULL, _IOFBF, 1 << 16);
   setvbuf(fo, NULL, _IOFBF, 1 << 16);
 
-  FileReader r(fi);
+  /* Sniff the content type for the method args (compression only).
+   * sniff_type() rewinds regular files; stdin is consumed, so its bytes
+   * are replayed through the reader prefix. */
+  static unsigned char snbuf[SNIFF_MAX];
+  size_t sn = 0;
+  int t = 0;
+  if (!opt.decompress) t = sniff_type(fi, snbuf, &sn);
+  FileReader r(fi, fi == stdin ? snbuf : NULL, fi == stdin ? sn : 0);
   FileWriter w(fo);
   struct stat st;
   bool have_st = in && fstat(fileno(fi), &st) == 0 && S_ISREG(st.st_mode);
@@ -333,6 +393,10 @@ static int process(const char *in, const char *out, const char *method) {
       }
     }
   } else {
+    const char *method = norm_method(method_arg, t);
+    if (opt.verbose)
+      fprintf(stderr, "%s: content type t=%d (%s)\n", progname, t,
+              t == 2 ? "exe" : t == 1 ? "text" : "binary");
     const char *base = NULL;
     if (in && !opt.noname) {  /* -n: store no name in the archive */
       const char *slash = strrchr(in, '/');
@@ -379,7 +443,7 @@ static int process(const char *in, const char *out, const char *method) {
 }
 
 int main(int argc, char **argv) {
-  const char *method = norm_method(DEF_METHOD);
+  const char *method_arg = DEF_METHOD;
   static const struct option lopts[] = {
     {"decompress", no_argument,       0, 'd'},
     {"uncompress", no_argument,       0, 'd'},
@@ -417,7 +481,7 @@ int main(int argc, char **argv) {
       case 'q': opt.quiet = true;     break;
       case 'v': opt.verbose = true;   break;
       case 'V': printf("%s %s\n", progname, ZPQ_VERSION); return 0;
-      case 'm': method = norm_method(optarg); break;
+      case 'm': method_arg = optarg; break;
       default:  usage(stderr); return 1;
     }
   }
@@ -447,7 +511,7 @@ int main(int argc, char **argv) {
   if (optind == argc) {  /* no files: stdin -> stdout */
     if (opt.list) return list_archive(NULL);
     if (opt.test) return test_archive(NULL);
-    return process(NULL, NULL, method);
+    return process(NULL, NULL, method_arg);
   }
 
   const size_t sl = strlen(SUFFIX);
@@ -474,7 +538,7 @@ int main(int argc, char **argv) {
       }
       int rc = opt.list ? list_archive(NULL)
                : opt.test ? test_archive(NULL)
-               : process(NULL, NULL, method);
+               : process(NULL, NULL, method_arg);
       if (rc) status = 1;
       continue;
     }
@@ -515,7 +579,7 @@ int main(int argc, char **argv) {
       }
     }
 
-    int rc = process(in, out, method);
+    int rc = process(in, out, method_arg);
     if (out) {
       if (rc == 1)                     unlink(out);  /* no partial output */
       else if (rc == 0 && !opt.keep)   unlink(in);   /* success: drop the input */
