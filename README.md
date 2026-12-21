@@ -14,7 +14,7 @@ Usage: zpq [-cCdfhklLnNqRStvV] [-m METHOD] [file ...]
   -L, --license      display software license
   -m, --zpaq METHOD  zpaq method: level 0..5 or libzpaq "x..." string
                      (default -m4)
-  -n, --no-name      do not store the original file name in the archive
+  -n, --no-name      do not store or restore name/mode/mtime
   -N, --name         store the original file name in the archive (default)
   -q, --quiet        suppress warnings
   -R, --recover      continue after checksum errors

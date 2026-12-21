@@ -192,7 +192,7 @@ static void usage(FILE *f) {
     "  -L, --license      display software license\n"
     "  -m, --zpaq METHOD  zpaq method: level 0..5 or libzpaq \"x...\" string\n"
     "                     (default -m4)\n"
-    "  -n, --no-name      do not store the original file name in the archive\n"
+    "  -n, --no-name      do not store or restore name/mode/mtime\n"
     "  -N, --name         store the original file name in the archive (default)\n"
     "  -q, --quiet        suppress warnings\n"
     "  -R, --recover      continue after checksum errors\n"
@@ -388,10 +388,6 @@ static int process(const char *in, const char *out, const char *method_arg) {
   FileWriter w(fo);
   struct stat st;
   bool have_st = in && fstat(fileno(fi), &st) == 0 && S_ISREG(st.st_mode);
-  /* metadata goes in the segment comment: "mode atime mtime" */
-  unsigned out_mode = 0;
-  struct timespec out_times[2];
-  bool have_meta = false;
   int rc = 0;
   bool bad = false;
   if (opt.decompress) {
@@ -403,11 +399,9 @@ static int process(const char *in, const char *out, const char *method_arg) {
     char sha1result[21];
     bool warned = false;
     if (opt.dosha1) d.setSHA1(&sha1);
-    NameWriter cw;
     while (d.findBlock()) {
       while (d.findFilename()) {
-        cw.reset();
-        d.readComment(&cw);
+        d.readComment();
         d.decompress();
         d.readSegmentEnd(sha1result);
         if (opt.dosha1) {
@@ -419,19 +413,6 @@ static int process(const char *in, const char *out, const char *method_arg) {
             if (!opt.recover) { rc = 1; break; }
             bad = true;
           }
-        }
-        unsigned m;
-        long long as, ms;
-        long an, mn;
-        /* libzpaq prefixes the comment with the uncompressed size */
-        if (sscanf(cw.name(), "%*d %o %lld %ld %lld %ld",
-                   &m, &as, &an, &ms, &mn) == 5) {
-          out_mode = m;
-          out_times[0].tv_sec = (time_t)as;
-          out_times[0].tv_nsec = an;
-          out_times[1].tv_sec = (time_t)ms;
-          out_times[1].tv_nsec = mn;
-          have_meta = true;
         }
       }
       if (rc) break;
@@ -448,13 +429,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
       const char *slash = strrchr(in, '/');
       base = slash ? slash + 1 : in;
     }
-    char comment[64] = "";
-    if (have_st)
-      snprintf(comment, sizeof comment, "%o %lld %ld %lld %ld",
-               st.st_mode & 07777,
-               (long long)st.st_atim.tv_sec, (long)st.st_atim.tv_nsec,
-               (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
-    libzpaq::compress(&r, &w, method, base, comment, opt.dosha1);
+    libzpaq::compress(&r, &w, method, base, "", opt.dosha1);
   }
 
   long long isize = -1;
@@ -476,16 +451,33 @@ static int process(const char *in, const char *out, const char *method_arg) {
     if (!rc) fprintf(stderr, "%s: %s: read error\n", progname, in);
     rc = 1;
   }
-  /* after fclose(fo) so the writes cannot clobber the restored times */
-  if (rc == 0 && out && have_meta) {
-    chmod(out, out_mode & 07777);
-    utimensat(AT_FDCWD, out, out_times, 0);
+  /* fs-side mode+mtime copy (xz/zstd-style); atime untouched */
+  if (rc == 0 && out && have_st && !opt.noname) {
+    chmod(out, st.st_mode & 0777);
+    const struct timespec t[2] = {{0, UTIME_OMIT}, st.st_mtim};
+    utimensat(AT_FDCWD, out, t, 0);
   }
   partial_output = NULL;
   if (rc == 0 && opt.verbose)
     fprintf(stderr, "%s:\t%lld -> %llu bytes\n", in ? in : "stdin", isize, w.count);
   if (bad && rc == 0) rc = 3;
   return rc;
+}
+
+/* First segment's stored name as basename; NULL if none. */
+static const char *peek_name(const char *in) {
+  static NameWriter w;
+  FILE *f = fopen(in, "rb");
+  if (!f) return NULL;
+  FileReader r(f);
+  libzpaq::Decompresser d;
+  d.setInput(&r);
+  w.reset();
+  const char *s = d.findBlock() && d.findFilename(&w) ? w.name() : "";
+  fclose(f);
+  const char *b = strrchr(s, '/');
+  if (b) s = b + 1;
+  return *s ? s : NULL;
 }
 
 int main(int argc, char **argv) {
@@ -614,10 +606,16 @@ int main(int argc, char **argv) {
           status = 1;
           continue;
         }
-        out = (char *)malloc(n - sl + 1);
+        /* default: restore the stored name; -n: archive name minus suffix */
+        const char *stored = opt.noname ? NULL : peek_name(in);
+        const char *slash = strrchr(in, '/');
+        size_t dirlen = slash ? (size_t)(slash - in) + 1 : 0;
+        size_t namelen = stored ? strlen(stored) : n - sl - dirlen;
+        out = (char *)malloc(dirlen + namelen + 1);
         if (!out) { fprintf(stderr, "%s: out of memory\n", progname); return 1; }
-        memcpy(out, in, n - sl);
-        out[n - sl] = 0;
+        memcpy(out, in, dirlen);
+        memcpy(out + dirlen, stored ? stored : in + dirlen, namelen);
+        out[dirlen + namelen] = 0;
       } else {
         if (has_suffix) {
           warnmsg("%s already has %s suffix -- unchanged", in, opt.suffix);
