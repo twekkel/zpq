@@ -370,17 +370,32 @@ static int process(const char *in, const char *out, const char *method_arg) {
   unsigned out_mode = 0;
   struct timespec out_times[2];
   bool have_meta = false;
+  int rc = 0;
   if (opt.decompress) {
     libzpaq::Decompresser d;
     d.setInput(&r);
     d.setOutput(&w);
+    /* Verify each segment's SHA-1 while extracting */
+    libzpaq::SHA1 sha1;
+    d.setSHA1(&sha1);
     NameWriter cw;
+    char sha1result[21];
     while (d.findBlock()) {
       while (d.findFilename()) {
         cw.reset();
         d.readComment(&cw);
         d.decompress();
-        d.readSegmentEnd();
+        d.readSegmentEnd(sha1result);
+        const char *digest = sha1.result();  /* also resets for next segment */
+        if (!sha1result[0])
+          warnmsg("%s: segment has no SHA-1 checksum; output not verified",
+                  in ? in : "stdin");
+        else if (memcmp(sha1result + 1, digest, 20)) {
+          fprintf(stderr, "%s: %s: SHA-1 mismatch\n", progname,
+                  in ? in : "stdin");
+          rc = 1;
+          break;
+        }
         unsigned m;
         long long as, ms;
         long an, mn;
@@ -395,6 +410,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
           have_meta = true;
         }
       }
+      if (rc) break;
     }
   } else {
     const char *method = norm_method(method_arg, t);
@@ -420,7 +436,6 @@ static int process(const char *in, const char *out, const char *method_arg) {
   long long isize = -1;
   if (have_st) isize = (long long)st.st_size;
 
-  int rc = 0;
   /* fgetc/fread return EOF on error too, so libzpaq sees a read error as
    * end of file; without this check the caller would unlink the original */
   if (ferror(fi)) {

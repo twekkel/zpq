@@ -8,15 +8,11 @@ LZMA_C    = Alloc CpuArch LzFind LzFindOpt LzmaDec LzmaEnc LzmaLib
 LZMA_O    = $(LZMA_C:=.o)
 LIB_H     = $(wildcard $(LIB)/*.h $(LIB)/liblzma/*.h)
 
-# NOAVX2=1 builds ./zpq-noavx2 instead of ./zpq: the JIT emits no AVX2 code
-# (SSE/scalar fallback), the AVX2 startup check is compiled out, and the
-# binary is compiled for a non-AVX2 baseline so it runs on older CPUs.
-# Override NOAVX2_MARCH to pick a different baseline (needs SSE4.1 for the
-# vector MIX paths, e.g. -march=penryn; x86-64-v2 = SSE4.2, 2008+ CPUs).
+# NOAVX2=1 implies also -march=x86-64-v2 baseline for easier cross-compiling
 NOAVX2       ?= 0
 NOAVX2_MARCH ?= -march=x86-64-v2
 ifeq ($(NOAVX2),1)
-TARGET     = zpq-noavx2
+TARGET     = zpq
 LIBZPAQ_O  = libzpaq-noavx2.o
 CXXFLAGS  := $(filter-out -march=native,$(CXXFLAGS)) $(NOAVX2_MARCH) -DNOAVX2
 else

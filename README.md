@@ -46,20 +46,12 @@ F = 0 none / 1 E8E9 / 2 WBPE, G = WBPE capital transform 0/1.
 ## Building
 
 ```
-make              # ./zpq, optimized for the build machine (-march=native)
-make NOAVX2=1     # ./zpq-noavx2: no AVX2 anywhere (see below)
+make              # optimized for the build machine (-march=native)
+make NOAVX2=1     # baseline build for CPUs without AVX2
 make test         # round-trip self-test
 ```
 
-The normal build requires a CPU with AVX2 (2011+): the ZPAQL JIT emits AVX2
-code for MIX operations and zpq refuses to start without AVX2 support.
-
-`make NOAVX2=1` builds `./zpq-noavx2` for older CPUs: the JIT falls back to
-SSE/scalar code paths, the AVX2 startup check is compiled out, and the
-binary is compiled for `-march=x86-64-v2` (SSE4.2, 2008+ CPUs; override with
-`NOAVX2_MARCH=...`, minimum SSE4.1 e.g. `-march=penryn` for the vector MIX
-paths). Compression output is byte-identical to the normal build, and
-archives are fully interchangeable between the two.
+The normal build requires a CPU with AVX2 (2011+).
 
 ## Benchmark
 
