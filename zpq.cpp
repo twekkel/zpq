@@ -108,7 +108,7 @@ static const char *progname = "zpq";
 
 static struct {
   bool decompress, dosha1 = true, force, keep, list, noname,
-       quiet, test, tostdout, verbose;
+       quiet, recover, test, tostdout, verbose;
 } opt;
 
 static void warnmsg(const char *fmt, ...) {
@@ -180,7 +180,7 @@ static void usage(FILE *f) {
   fprintf(f,
     "%s %s (libzpaq) compressor\n"
     "\n"
-    "Usage: %s [-cCdfhklLnNqtvV] [-m METHOD] [file ...]\n"
+    "Usage: %s [-cCdfhklLnNqRtvV] [-m METHOD] [file ...]\n"
     "  -c, --stdout       write to stdout, keep input files\n"
     "  -C, --no-checksum  disable checksums\n"
     "  -d, --decompress   decompress\n"
@@ -194,6 +194,7 @@ static void usage(FILE *f) {
     "  -n, --no-name      do not store the original file name in the archive\n"
     "  -N, --name         store the original file name in the archive (default)\n"
     "  -q, --quiet        suppress warnings\n"
+    "  -R, --recover      continue after checksum errors\n"
     "  -t, --test         test archive integrity (SHA-1)\n"
     "  -v, --verbose      verbose mode\n"
     "  -V, --version      display version number\n"
@@ -305,7 +306,7 @@ static int test_archive(const char *name) {
       int v = verify_segment(&sha1, sha1result, src);
       if (v == 2) {
         if (!warned) {
-          fprintf(stderr, "%s: %s: no SHA-1 checksum\n", progname, src);
+          warnmsg("%s: no SHA-1 checksum", src);
           warned = true;
         }
       } else if (v) {
@@ -349,7 +350,8 @@ static int sniff_type(FILE *fi, unsigned char *buf, size_t *len) {
   return 0;
 }
 
-/* Run one job. Returns 0 ok, 1 failed, 2 output not created. */
+/* Run one job. Returns 0 ok, 1 failed, 2 output not created,
+ * 3 finished but with unverified segments kept (-R). */
 static int process(const char *in, const char *out, const char *method_arg) {
   const char *src = in ? in : "stdin";
   FILE *fi = stdin, *fo = stdout;
@@ -389,6 +391,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
   struct timespec out_times[2];
   bool have_meta = false;
   int rc = 0;
+  bool bad = false;
   if (opt.decompress) {
     libzpaq::Decompresser d;
     d.setInput(&r);
@@ -410,7 +413,10 @@ static int process(const char *in, const char *out, const char *method_arg) {
           if (v == 2 && !warned) {
             warnmsg("%s: segment has no SHA-1 checksum; output not verified", src);
             warned = true;
-          } else if (v == 1) { rc = 1; break; }
+          } else if (v == 1) {
+            if (!opt.recover) { rc = 1; break; }
+            bad = true;
+          }
         }
         unsigned m;
         long long as, ms;
@@ -476,6 +482,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
   partial_output = NULL;
   if (rc == 0 && opt.verbose)
     fprintf(stderr, "%s:\t%lld -> %llu bytes\n", in ? in : "stdin", isize, w.count);
+  if (bad && rc == 0) rc = 3;
   return rc;
 }
 
@@ -492,6 +499,7 @@ int main(int argc, char **argv) {
     {"no-checksum", no_argument,       0, 'C'},
     {"no-name",     no_argument,       0, 'n'},
     {"quiet",       no_argument,       0, 'q'},
+    {"recover",     no_argument,       0, 'R'},
     {"stdout",      no_argument,       0, 'c'},
     {"test",        no_argument,       0, 't'},
     {"to-stdout",   no_argument,       0, 'c'},
@@ -503,7 +511,7 @@ int main(int argc, char **argv) {
   };
 
   int o;
-  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqtvV", lopts, NULL)) != -1) {
+  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqRtvV", lopts, NULL)) != -1) {
     switch (o) {
       case 'c': opt.tostdout = true;   break;
       case 'C': opt.dosha1 = false;    break;
@@ -517,6 +525,7 @@ int main(int argc, char **argv) {
       case 'n': opt.noname = true;     break;
       case 'N': opt.noname = false;    break;
       case 'q': opt.quiet = true;      break;
+      case 'R': opt.recover = true;    break;
       case 't': opt.test = true;       break;
       case 'v': opt.verbose = true;    break;
       case 'V': printf("%s %s\n", progname, ZPQ_VERSION); return 0;
@@ -577,7 +586,7 @@ int main(int argc, char **argv) {
       int rc = opt.list ? list_archive(NULL)
                : opt.test ? test_archive(NULL)
                : process(NULL, NULL, method_arg);
-      if (rc) status = 1;
+      if (rc) status = rc == 2 ? 1 : rc;
       continue;
     }
 
@@ -623,7 +632,7 @@ int main(int argc, char **argv) {
       else if (rc == 0 && !opt.keep)   unlink(in);   /* success: drop the input */
       free(out);
     }
-    if (rc) status = 1;
+    if (rc) status = rc == 2 ? 1 : rc;
   }
   if (opt.list) list_totals();
   return status;
