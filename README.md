@@ -3,7 +3,7 @@
 ```
 zpq 0.9.1 (libzpaq) compressor
 
-Usage: zpq [-cCdfhklLnNqRtvV] [-m METHOD] [file ...]
+Usage: zpq [-cCdfhklLnNqRStvV] [-m METHOD] [file ...]
   -c, --stdout       write to stdout, keep input files
   -C, --no-checksum  disable checksums
   -d, --decompress   decompress
@@ -18,6 +18,7 @@ Usage: zpq [-cCdfhklLnNqRtvV] [-m METHOD] [file ...]
   -N, --name         store the original file name in the archive (default)
   -q, --quiet        suppress warnings
   -R, --recover      continue after checksum errors
+  -S, --suffix=SUF   set archive suffix (default .zpq)
   -t, --test         test archive integrity (SHA-1)
   -v, --verbose      verbose mode
   -V, --version      display version number

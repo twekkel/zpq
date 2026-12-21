@@ -109,6 +109,7 @@ static const char *progname = "zpq";
 static struct {
   bool decompress, dosha1 = true, force, keep, list, noname,
        quiet, recover, test, tostdout, verbose;
+  const char *suffix = SUFFIX;
 } opt;
 
 static void warnmsg(const char *fmt, ...) {
@@ -180,7 +181,7 @@ static void usage(FILE *f) {
   fprintf(f,
     "%s %s (libzpaq) compressor\n"
     "\n"
-    "Usage: %s [-cCdfhklLnNqRtvV] [-m METHOD] [file ...]\n"
+    "Usage: %s [-cCdfhklLnNqRStvV] [-m METHOD] [file ...]\n"
     "  -c, --stdout       write to stdout, keep input files\n"
     "  -C, --no-checksum  disable checksums\n"
     "  -d, --decompress   decompress\n"
@@ -195,6 +196,7 @@ static void usage(FILE *f) {
     "  -N, --name         store the original file name in the archive (default)\n"
     "  -q, --quiet        suppress warnings\n"
     "  -R, --recover      continue after checksum errors\n"
+    "  -S, --suffix=SUF   set archive suffix (default .zpq)\n"
     "  -t, --test         test archive integrity (SHA-1)\n"
     "  -v, --verbose      verbose mode\n"
     "  -V, --version      display version number\n"
@@ -213,8 +215,8 @@ static void list_row(const char *name, const char *stored,
 
   const char *shown = stored && *stored ? stored : (name ? name : "-");
   int len = (int)strlen(shown);
-  if (shown == name && len > (int)strlen(SUFFIX) && !strcmp(shown + len - strlen(SUFFIX), SUFFIX))
-    len -= (int)strlen(SUFFIX);
+  if (shown == name && len > (int)strlen(opt.suffix) && !strcmp(shown + len - strlen(opt.suffix), opt.suffix))
+    len -= (int)strlen(opt.suffix);
 
   char c[24] = "-", ratio[16] = "-";
   if (csize >= 0) {
@@ -501,6 +503,7 @@ int main(int argc, char **argv) {
     {"quiet",       no_argument,       0, 'q'},
     {"recover",     no_argument,       0, 'R'},
     {"stdout",      no_argument,       0, 'c'},
+    {"suffix",      required_argument, 0, 'S'},
     {"test",        no_argument,       0, 't'},
     {"to-stdout",   no_argument,       0, 'c'},
     {"uncompress",  no_argument,       0, 'd'},
@@ -511,7 +514,7 @@ int main(int argc, char **argv) {
   };
 
   int o;
-  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqRtvV", lopts, NULL)) != -1) {
+  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqRS:tvV", lopts, NULL)) != -1) {
     switch (o) {
       case 'c': opt.tostdout = true;   break;
       case 'C': opt.dosha1 = false;    break;
@@ -526,12 +529,14 @@ int main(int argc, char **argv) {
       case 'N': opt.noname = false;    break;
       case 'q': opt.quiet = true;      break;
       case 'R': opt.recover = true;    break;
+      case 'S': opt.suffix = optarg;   break;
       case 't': opt.test = true;       break;
       case 'v': opt.verbose = true;    break;
       case 'V': printf("%s %s\n", progname, ZPQ_VERSION); return 0;
       default:  usage(stderr); return 1;
     }
   }
+  if (!*opt.suffix) { fprintf(stderr, "%s: empty suffix\n", progname); return 1; }
 
 #ifdef ZPQ_CHECK_AVX2
   if (!detectAVX2()) {
@@ -561,7 +566,7 @@ int main(int argc, char **argv) {
     return process(NULL, NULL, method_arg);
   }
 
-  const size_t sl = strlen(SUFFIX);
+  const size_t sl = strlen(opt.suffix);
   int status = 0;
   for (int i = optind; i < argc; ++i) {
     const char *in = argv[i];
@@ -600,7 +605,7 @@ int main(int argc, char **argv) {
     }
 
     char *out = NULL;
-    int has_suffix = n > sl && !strcmp(in + n - sl, SUFFIX);
+    int has_suffix = n > sl && !strcmp(in + n - sl, opt.suffix);
 
     if (!opt.tostdout) {
       if (opt.decompress) {
@@ -615,14 +620,14 @@ int main(int argc, char **argv) {
         out[n - sl] = 0;
       } else {
         if (has_suffix) {
-          warnmsg("%s already has %s suffix -- unchanged", in, SUFFIX);
+          warnmsg("%s already has %s suffix -- unchanged", in, opt.suffix);
           status = 1;
           continue;
         }
         out = (char *)malloc(n + sl + 1);
         if (!out) { fprintf(stderr, "%s: out of memory\n", progname); return 1; }
         memcpy(out, in, n);
-        memcpy(out + n, SUFFIX, sl + 1);
+        memcpy(out + n, opt.suffix, sl + 1);
       }
     }
 
