@@ -107,7 +107,8 @@ static const char *norm_method(const char *m, int t) {
 static const char *progname = "zpq";
 
 static struct {
-  bool decompress, tostdout, keep, force, list, test, noname, quiet, verbose;
+  bool decompress, dosha1 = true, force, keep, list, noname,
+       quiet, test, tostdout, verbose;
 } opt;
 
 static void warnmsg(const char *fmt, ...) {
@@ -179,22 +180,23 @@ static void usage(FILE *f) {
   fprintf(f,
     "%s %s (libzpaq) compressor\n"
     "\n"
-    "Usage: %s [-cdfhkLlNnqVv] [-m METHOD] [file ...]\n"
+    "Usage: %s [-cCdfhklLnNqtvV] [-m METHOD] [file ...]\n"
     "  -c, --stdout       write to stdout, keep input files\n"
+    "  -C, --no-checksum  disable checksums\n"
     "  -d, --decompress   decompress\n"
     "  -f, --force        overwrite output files, allow terminal I/O\n"
     "  -h, --help         show this help\n"
     "  -k, --keep         keep input files\n"
     "  -l, --list         list archive contents\n"
     "  -L, --license      display software license\n"
+    "  -m, --zpaq METHOD  zpaq method: level 0..5 or libzpaq \"x...\" string\n"
+    "                     (default -m4)\n"
     "  -n, --no-name      do not store the original file name in the archive\n"
     "  -N, --name         store the original file name in the archive (default)\n"
     "  -q, --quiet        suppress warnings\n"
     "  -t, --test         test archive integrity (SHA-1)\n"
     "  -v, --verbose      verbose mode\n"
     "  -V, --version      display version number\n"
-    "  -m, --zpaq METHOD  zpaq method: level 0..5 or libzpaq \"x...\" string\n"
-    "                     (default -m4)\n"
     "\n"
     "With no FILE, or when FILE is -, read standard input.\n",
     progname, ZPQ_VERSION, progname);
@@ -265,8 +267,20 @@ static int list_archive(const char *name) {
   return 0;
 }
 
+/* 0 ok, 1 mismatch (printed), 2 no checksum. Resets sha1 per segment. */
+static int verify_segment(libzpaq::SHA1 *sha1, const char *stored, const char *src) {
+  const char *digest = sha1->result();
+  if (!stored[0]) return 2;
+  if (memcmp(stored + 1, digest, 20)) {
+    fprintf(stderr, "%s: %s: SHA-1 mismatch\n", progname, src);
+    return 1;
+  }
+  return 0;
+}
+
 /* Test one archive: decompress to a counting writer, verify the SHA-1. */
 static int test_archive(const char *name) {
+  const char *src = name ? name : "stdin";
   FILE *fi = stdin;
   if (name) {
     fi = fopen(name, "rb");
@@ -282,25 +296,28 @@ static int test_archive(const char *name) {
   libzpaq::SHA1 sha1;
   d.setSHA1(&sha1);
   char sha1result[21];
-  int rc = 0;
+  bool warned = false;
   while (d.findBlock()) {
     while (d.findFilename()) {
       d.readComment();
       d.decompress();
       d.readSegmentEnd(sha1result);
-      if (!sha1result[0]) {
-        fprintf(stderr, "%s: %s: no SHA-1 checksum\n", progname, name ? name : "stdin");
-        rc = 1;
-      } else if (memcmp(sha1result + 1, sha1.result(), 20)) {
-        fprintf(stderr, "%s: %s: SHA-1 mismatch\n", progname, name ? name : "stdin");
-        rc = 1;
+      int v = verify_segment(&sha1, sha1result, src);
+      if (v == 2) {
+        if (!warned) {
+          fprintf(stderr, "%s: %s: no SHA-1 checksum\n", progname, src);
+          warned = true;
+        }
+      } else if (v) {
+        if (fi != stdin) fclose(fi);
+        return 1;
       }
     }
   }
   if (fi != stdin) fclose(fi);
-  if (rc == 0 && opt.verbose)
-    fprintf(stderr, "%s:\tOK\n", name ? name : "stdin");
-  return rc;
+  if (opt.verbose)
+    fprintf(stderr, "%s:\tOK\n", src);
+  return 0;
 }
 
 /* Content sniff for the zpaqf content-type method arg t:
@@ -334,6 +351,7 @@ static int sniff_type(FILE *fi, unsigned char *buf, size_t *len) {
 
 /* Run one job. Returns 0 ok, 1 failed, 2 output not created. */
 static int process(const char *in, const char *out, const char *method_arg) {
+  const char *src = in ? in : "stdin";
   FILE *fi = stdin, *fo = stdout;
   if (in) {
     fi = fopen(in, "rb");
@@ -377,24 +395,22 @@ static int process(const char *in, const char *out, const char *method_arg) {
     d.setOutput(&w);
     /* Verify each segment's SHA-1 while extracting */
     libzpaq::SHA1 sha1;
-    d.setSHA1(&sha1);
-    NameWriter cw;
     char sha1result[21];
+    bool warned = false;
+    if (opt.dosha1) d.setSHA1(&sha1);
+    NameWriter cw;
     while (d.findBlock()) {
       while (d.findFilename()) {
         cw.reset();
         d.readComment(&cw);
         d.decompress();
         d.readSegmentEnd(sha1result);
-        const char *digest = sha1.result();  /* also resets for next segment */
-        if (!sha1result[0])
-          warnmsg("%s: segment has no SHA-1 checksum; output not verified",
-                  in ? in : "stdin");
-        else if (memcmp(sha1result + 1, digest, 20)) {
-          fprintf(stderr, "%s: %s: SHA-1 mismatch\n", progname,
-                  in ? in : "stdin");
-          rc = 1;
-          break;
+        if (opt.dosha1) {
+          int v = verify_segment(&sha1, sha1result, src);
+          if (v == 2 && !warned) {
+            warnmsg("%s: segment has no SHA-1 checksum; output not verified", src);
+            warned = true;
+          } else if (v == 1) { rc = 1; break; }
         }
         unsigned m;
         long long as, ms;
@@ -430,7 +446,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
                st.st_mode & 07777,
                (long long)st.st_atim.tv_sec, (long)st.st_atim.tv_nsec,
                (long long)st.st_mtim.tv_sec, (long)st.st_mtim.tv_nsec);
-    libzpaq::compress(&r, &w, method, base, comment);
+    libzpaq::compress(&r, &w, method, base, comment, opt.dosha1);
   }
 
   long long isize = -1;
@@ -439,7 +455,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
   /* fgetc/fread return EOF on error too, so libzpaq sees a read error as
    * end of file; without this check the caller would unlink the original */
   if (ferror(fi)) {
-    fprintf(stderr, "%s: %s: read error\n", progname, in ? in : "stdin");
+    fprintf(stderr, "%s: %s: read error\n", progname, src);
     rc = 1;
   }
   int werr = ferror(fo);  /* check before fclose invalidates the stream */
@@ -466,43 +482,44 @@ static int process(const char *in, const char *out, const char *method_arg) {
 int main(int argc, char **argv) {
   const char *method_arg = DEF_METHOD;
   static const struct option lopts[] = {
-    {"decompress", no_argument,       0, 'd'},
-    {"uncompress", no_argument,       0, 'd'},
-    {"stdout",     no_argument,       0, 'c'},
-    {"to-stdout",  no_argument,       0, 'c'},
-    {"keep",       no_argument,       0, 'k'},
-    {"force",      no_argument,       0, 'f'},
-    {"list",       no_argument,       0, 'l'},
-    {"test",       no_argument,       0, 't'},
-    {"license",    no_argument,       0, 'L'},
-    {"no-name",    no_argument,       0, 'n'},
-    {"name",       no_argument,       0, 'N'},
-    {"quiet",      no_argument,       0, 'q'},
-    {"verbose",    no_argument,       0, 'v'},
-    {"zpaq",       required_argument, 0, 'm'},
-    {"help",       no_argument,       0, 'h'},
-    {"version",    no_argument,       0, 'V'},
+    {"decompress",  no_argument,       0, 'd'},
+    {"force",       no_argument,       0, 'f'},
+    {"help",        no_argument,       0, 'h'},
+    {"keep",        no_argument,       0, 'k'},
+    {"license",     no_argument,       0, 'L'},
+    {"list",        no_argument,       0, 'l'},
+    {"name",        no_argument,       0, 'N'},
+    {"no-checksum", no_argument,       0, 'C'},
+    {"no-name",     no_argument,       0, 'n'},
+    {"quiet",       no_argument,       0, 'q'},
+    {"stdout",      no_argument,       0, 'c'},
+    {"test",        no_argument,       0, 't'},
+    {"to-stdout",   no_argument,       0, 'c'},
+    {"uncompress",  no_argument,       0, 'd'},
+    {"verbose",     no_argument,       0, 'v'},
+    {"version",     no_argument,       0, 'V'},
+    {"zpaq",        required_argument, 0, 'm'},
     {0, 0, 0, 0}
   };
 
   int o;
-  while ((o = getopt_long(argc, argv, "cdfhkLlNnqtVvm:", lopts, NULL)) != -1) {
+  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqtvV", lopts, NULL)) != -1) {
     switch (o) {
-      case 'c': opt.tostdout = true;  break;
+      case 'c': opt.tostdout = true;   break;
+      case 'C': opt.dosha1 = false;    break;
       case 'd': opt.decompress = true; break;
-      case 'f': opt.force = true;     break;
-      case 'h': usage(stdout); return 0;
-      case 'k': opt.keep = true;      break;
-      case 'l': opt.list = true;      break;
-      case 't': opt.test = true;      break;
-      case 'L': printf("%s %s\n%s\n\n%s", progname, ZPQ_VERSION, ZPQ_LICENSE, ZPQ_CREDITS);
-                return 0;
-      case 'n': opt.noname = true;    break;
-      case 'N': opt.noname = false;   break;
-      case 'q': opt.quiet = true;     break;
-      case 'v': opt.verbose = true;   break;
+      case 'f': opt.force = true;      break;
+      case 'h': usage(stdout);         return 0;
+      case 'k': opt.keep = true;       break;
+      case 'l': opt.list = true;       break;
+      case 'L': printf("%s %s\n%s\n\n%s", progname, ZPQ_VERSION, ZPQ_LICENSE, ZPQ_CREDITS); return 0;
+      case 'm': method_arg = optarg;   break;
+      case 'n': opt.noname = true;     break;
+      case 'N': opt.noname = false;    break;
+      case 'q': opt.quiet = true;      break;
+      case 't': opt.test = true;       break;
+      case 'v': opt.verbose = true;    break;
       case 'V': printf("%s %s\n", progname, ZPQ_VERSION); return 0;
-      case 'm': method_arg = optarg; break;
       default:  usage(stderr); return 1;
     }
   }
