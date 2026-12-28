@@ -53,16 +53,15 @@ static bool detectAVX2() {
 
 #define ZPQ_LICENSE \
   "zpq is released into the public domain. Third-party code in lib/ keeps\n" \
-  "its own license: libsais is Apache-2.0 with LLVM exceptions, and\n" \
-  "libzpaq's WBPE filter is GPL-3, so binaries built with it are distributed\n" \
-  "under GPL-3. See LICENSE."
+  "its own license: libsais is Apache-2.0 with LLVM exceptions, liblzma is\n" \
+  "public domain. See LICENSE."
 #define ZPQ_VERSION      "0.9.1"
 #define ZPQ_CREDITS \
   "The libzpaq code (lib/libzpaq.*) is by Matt Mahoney, released into\n" \
-  "the public domain (WBPE part: GPL-3, (C) 2011 Dell Inc.). The suffix\n" \
-  "array construction is libsais (lib/libsais.*), Apache-2.0 with LLVM\n" \
-  "exceptions, (C) 2021-2026 Ilya Grebnov. liblzma (lib/liblzma/) is public\n" \
-  "domain, (C) Igor Pavlov (7-Zip).\n"
+  "the public domain. The lxf pre-transform (lxf.h) is zpq's own, public\n" \
+  "domain. The suffix array construction is libsais (lib/libsais.*),\n" \
+  "Apache-2.0 with LLVM exceptions, (C) 2021-2026 Ilya Grebnov. liblzma\n" \
+  "(lib/liblzma/) is public domain, (C) Igor Pavlov (7-Zip).\n"
 
 /* set while writing to a file, so error() can remove partial output */
 static const char *partial_output = NULL;
@@ -87,12 +86,10 @@ void error(const char* msg) {
  * is sniffed from the input by sniff_type():
  * 1 = text, 2 = x86 exe (enables the E8E9 filter), 0 = binary.
  * info is 255 for text (zpaqf's saturated-counter value) and 0 for
- * binary/exe: info&255 >= 241 selects libzpaq's GPL WBPE model branches
- * (libzpaq.cpp digit-method expansion), which compress binary/exe data
- * 5-13% worse (measured) - keep them off unless the input is text.
- * Levels 0-2 are unaffected (same model branch in libzpaq's digit-method
- * expansion); levels 3-5 improve substantially and match/beat zpaqf's
- * own levels. A full "x..." config or an explicit digit method with
+ * binary/exe. Levels 0-2 are unaffected (same model branch in
+ * libzpaq's digit-method expansion); levels 3-5 improve substantially
+ * and match/beat zpaqf's own levels. A full "x..." config or an
+ * explicit digit method with
  * args passes through unchanged. */
 static const char *norm_method(const char *m, int t) {
   static char buf[24];

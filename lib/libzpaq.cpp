@@ -9,10 +9,6 @@
 
   The Salsa20/8 code for Scrypt is by D. Bernstein and is public domain.
 
-  WBPE is based on wbpe.cpp v1.1 - Preprocessor for text compression
-                        (C) 2011, Dell Inc. Written by Matt Mahoney. GPL-3
-                        https://www.gnu.org/licenses/gpl-3.0.html
-
   LZMA SDK 26.01 (2026-04-27)   -   public domain
 
   All of the remaining software is provided as-is, with no warranty.
@@ -33,7 +29,11 @@ See libzpaq.h for additional documentation.
 #include <vector>
 #include <stdio.h>
 
-#define GPL  // comment to disable GPL source (WBPE)
+// zpq-local: lxf pre-transform (public domain, see ../lxf.h). Transform id 13
+// (the former GPL-3 WBPE) is retired and remains reserved so all later
+// method ids stay stable; its archives still decode via the ZPAQL pcomp
+// carried in each block header.
+#include "../lxf.h"
 
 #ifdef unix
 #ifndef NOJIT
@@ -5252,362 +5252,6 @@ void LZBuffer::write_match(unsigned len, unsigned off) {
     }
   }
 }
-#ifdef GPL
-// WBPE is based on wbpe.cpp v1.1 - Preprocessor for text compression
-// word byte pair encoding
-class WBPE: public libzpaq::Reader {
-  const unsigned char* in;    // input pointer
-  const unsigned n;           // input length
-  unsigned i;                 // current location in in (0 <= i < n)
-  unsigned rpos, wpos;        // read, write pointers
-  enum {BUFSIZE=1<<18};       // output buffer size
-  unsigned char buf[BUFSIZE]; // output buffer
-  static const int LEN=19;    // maximum string length
-  int idx[256];               //  fast lookup index
-  int slen;                   //length of s in 0..LEN
-  unsigned inpos,outpos;
-  unsigned char ins[LEN+1]={0};  // input buffer
-  int esc, cap, upper;
-  bool doCap;
-  // Hash table or dictionary element containing a count and a word
-  struct Element {
-    int count;
-    unsigned char s[LEN+1];  // length in first byte
-  };
-
-  Element dict2[256];
-
-  bool less(const Element& a, const Element& b) {
-  for (int i=1; i<=a.s[0] && i<=b.s[0]; ++i) {
-    int ac=chartype(a.s[i]), bc=chartype(b.s[i]);
-    if (ac<bc) return true;
-    if (ac>bc) return false;
-    if (a.s[i]<b.s[i]) return true;
-    if (a.s[i]>b.s[i]) return false;
-  }
-  return a.s[0]<b.s[0];
-}
-  // For counting strings
-  struct Hashtable {
-    enum {N=1<<18};  // N strings of length LEN
-    libzpaq::Array<Element> t;  // table of N
-    void count(const unsigned char* s, int len) {
-    if (len>LEN) len=len;
-    if (len<1) return;
-    if (!s) return;
-
-    // Compute hash
-    unsigned int h=0;
-    for (int i=0; i<len; ++i) {
-      h+=s[i]+1;
-      h*=773;
-    }
-    h&=N-1;
-
-    // Look for s in t. If found then increment count. If not found then
-    // insert in first of 4 empty slots. If full then give up.
-    for (int i=0; i<4; ++i) {
-      if (t[h^i].s[0]==len && memcmp(t[h^i].s+1, s, len)==0) {
-        ++t[h^i].count;
-        return;
-      }
-      else if (t[h^i].count==0) {
-        t[h^i].count=1;
-        t[h^i].s[0]=len;
-        memcpy(t[h^i].s+1, s, len);
-        return;
-      }
-    }
-  }
-    Hashtable():t(N) {}
-  };
-
-  void fill();  // encode to buf
-
-  // write 1 byte
-  void put(int c) {
-    assert(wpos<BUFSIZE);
-    buf[wpos++]=c;
-    outpos++;
-  }
-
-  // words are strings of the same chartype
-  int chartype(int c) {
-    c&=255;
-    if (c<=32) return 1;  // whitespace
-    if (c>='A' && c<='Z') return 257;  // uppercase letter
-    if (c>='a' && c<='z') return 257;  // lowercase letter
-    if (c>=128) return 257;  // unicode letter
-    if (c>='0' && c<='9') return 256;  // digit
-    return c;  // punctuation
-  }
-
-  // Upper case?
-  int isupper(int c) {
-    return c>='A' && c<='Z';
-  }
-
-  enum {TEXT=256, ESC, CAP, UPPER};  // decoding states
-
-  // Compare s[0..len-1] and t[0..len-1]. If equal return TEXT.
-  // If equal except case of first byte then return CAP.
-  // If equal except case of all bytes is opposite then return UPPER.
-  // Otherwise return ESC.
-  int match(const unsigned char* s, const unsigned char* t, int len) {
-    if (len<1 || !memcmp(s, t, len))
-       return TEXT;
-    if ((s[0]^t[0])==32 && (len<2 || !memcmp(s+1, t+1, len-1)))
-       return CAP;
-    for (int i=0; i<len; ++i)
-      if ((s[i]^t[i])!=32)
-        return ESC;
-    return UPPER;
-  }
-
-  // Decode c in dict[dn][3] to out where out[0] is current length
-  // dict[i][0..2] means that dict[i][0] decodes recursively to
-  // the byte pair dict[i][1], dict[i][2]. If no dict[i][0] matches
-  // c for lower i, then c decodes to itself.
-  void printto(unsigned char dict[][3], int dn, int c, unsigned char* out) {
-    int i;
-    for (i=dn-1; i>=0 && dict[i][0]!=c; --i);  // find dict[i][0] == c
-    if (i>=0) {  // found?
-      printto(dict, i, dict[i][1], out);
-      printto(dict, i, dict[i][2], out);
-    }
-    else
-      out[++out[0]]=c;
-  }
-
-public:
-  WBPE(StringBuffer& inbuf, int args[], const unsigned* sap=0);
-
-  // return 1 byte of compressed output (overrides Reader)
-  int get() {
-    int c=-1;
-    if (rpos==wpos) fill();
-    if (rpos<wpos) c=buf[rpos++];
-    if (rpos==wpos) rpos=wpos=0;
-    return c;
-  }
-
-  // Read up to p[0..n-1] and return bytes read.
-  int read(char* p, int n);
-  void build();
-};
-
-// Read n bytes of compressed output into p and return number of
-// bytes read in 0..n. 0 signals EOF (overrides Reader).
-int WBPE::read(char* p, int n) {
-  if (rpos==wpos) fill();
-  int nr=n;
-  if (nr>int(wpos-rpos)) nr=wpos-rpos;
-  if (nr) memcpy(p, buf+rpos, nr);
-  rpos+=nr;
-  assert(rpos<=wpos);
-  if (rpos==wpos) rpos=wpos=0;
-  return nr;
-}
-
-WBPE::WBPE(StringBuffer& inbuf, int args[], const unsigned* sap):
-    in(inbuf.data()),
-    n(inbuf.size()),
-    i(0),
-    rpos(0), wpos(0),
-    slen(0),inpos(0),outpos(0),
-    esc(-1), cap(-1),upper(-1),doCap(args[2]==1) {
-  assert(args[0]>=0);
-  assert(n<=(1u<<20<<args[0]));
-  memset(dict2, 0, sizeof(dict2));
-  build();
-  fill();
-}
-void WBPE::build() {
-    assert(in || n==0);
-    // Parse input into a Hashtable and count. A token consists
-  // of up to LEN characters of the same type such that all
-  // letters are the same case or only the first letter is upper case.
-  // Store as lower case.
-  int c;        // input byte
-  int chars=0;  // input limited to 2 GB to prevent int overflows
-  Hashtable ht; // list of input words with counts
-  unsigned char s[LEN+1]={0};  // input buffer
-  int len=0;    //length of s in 0..LEN
-  int n1[256]={0};  // char count
-
-  // Pass 1, building dictionary...
-  while (inpos<n) {
-    c=in[inpos++];
-    ++n1[c];
-    if (len==0)
-      s[len++]=c;
-    else if (len<LEN && chartype(c)==chartype(s[len-1])
-        && isupper(c)<=isupper(s[0])
-        && (len==1 || isupper(c)==isupper(s[len-1])))
-      s[len++]=c;
-    else {
-        // convert to lower case
-        if (doCap) for (int i=0; i<len && isupper(s[i]); ++i)
-          s[i]^=32;
-      ht.count(s, len);
-      len=1;
-      s[0]=c;
-    }
-  }
-  if (len>0) ht.count(s, len);
-
-  // Find 3 least freqent bytes to represent ESC, CAP, UPPER
-  for (int i=0; i<256; ++i)
-    if (esc<0 || n1[i]<n1[esc]) esc=i;
-  for (int i=0; i<256; ++i)
-    if (i!=esc && (cap<0 || n1[i]<n1[cap])) cap=i;
-  for (int i=0; i<256; ++i)
-    if (i!=esc && i!=cap && (upper<0 || n1[i]<n1[upper])) upper=i;
-
-  // Reduce using byte code pairing
-  int escaped=0;
-  unsigned char dict[512][3]={{0}};  // BPE [0] expands to [1],[2]
-  int dn;  // size of dict
-  for (dn=0; dn<512; ++dn) {
-    // Count bytes and pairs
-    int c1=0, n2[256][256]={{0}};
-    memset(n1, 0, sizeof(n1));
-    for (int i=0; i<Hashtable::N; ++i) {
-      if (ht.t[i].count) {
-        for (int j=1; j<=ht.t[i].s[0]; ++j) {
-          int c0=ht.t[i].s[j]&255;
-          n1[c0]+=ht.t[i].count;
-          if (j>1) n2[c1][c0]+=ht.t[i].count;
-          c1=c0;
-        }
-      }
-    }
-
-    // Find least frequent byte
-    int min0=-1;
-    for (int i=0; i<256; ++i)
-      if (n1[i]>=0 && (min0<0 || n1[i]<n1[min0])
-          && i!=cap && i!=esc && i!=upper)
-        min0=i;
-    if (min0<0) break;
-
-    // Find most frequent pair
-    int max0=0, max1=0;
-    for (int i=0; i<256; ++i)
-      for (int j=0; j<256; ++j)
-        if (n2[i][j]>n2[max1][max0])
-          max1=i, max0=j;
-
-    // Quit if encoding would make the string larger
-    if (n1[min0]>=n2[max1][max0]) break;
-
-    // Update dict
-    escaped+=n1[min0];  // size of data in ht
-    dict[dn][0]=min0;
-    dict[dn][1]=max1;
-    dict[dn][2]=max0;
-
-    // Update ht with pair substitution
-    int size=escaped;
-    for (int i=0; i<Hashtable::N; ++i) {
-      if (ht.t[i].count) {
-        int k=1;  // output pointer
-        for (int j=1; j<=ht.t[i].s[0]; ++j, ++k) {
-          if (j<ht.t[i].s[0] && ht.t[i].s[j]==max1 && ht.t[i].s[j+1]==max0)
-            ht.t[i].s[k]=min0, ++j;
-          else if (k<j)
-            ht.t[i].s[k]=ht.t[i].s[j];
-        }
-        ht.t[i].s[0]=k-1;
-        size+=ht.t[i].count*(k-1);
-      }
-    }
-  }
-
-  // Create expanded dictionary
-  //Element dict2[256];
-  for (int i=0; i<256; ++i)
-    printto(dict, dn, i, dict2[i].s);
-  dict2[cap].s[0]=0;  // empty
-  dict2[esc].s[0]=0;
-  dict2[upper].s[0]=0;
-
-  // Bubble sort alphabetically. ESC and CAP will move to the front.
-  for (int i=255; i>=0; --i) {
-    for (int j=0; j<i; ++j) {
-      if (less(dict2[j+1], dict2[j])) {
-        Element t=dict2[j];
-        dict2[j]=dict2[j+1];
-        dict2[j+1]=t;
-      }
-    }
-  }
-
-  // Build index for fast lookup.
-  // idx[c] = location of first word in dict2 starting with c
-  // or 256 if not found.
-  //int idx[256];
-  for (int i=0; i<256; ++i)
-    idx[i]=256;
-  for (int i=256; i>=0; --i)
-    if (dict2[i].s[0])
-      idx[dict2[i].s[1]]=i;
-
-  // Write output header
-  esc=0;
-  cap=1;
-  upper=2;
-  put(esc);
-  put(cap);
-  put(upper);
-  for (int i=0; i<256; ++i) {
-    for (int j=0; j<=dict2[i].s[0]; ++j)
-      put(dict2[i].s[j]);
-  }
-  inpos=0;
-  slen=0;
-}
-
-// Encode from in to buf until end of input or buf is not empty
-void WBPE::fill() {
-  while ((wpos+2)<BUFSIZE  && (inpos<=n || slen)) {
-    // fill input buffer ins
-    while (slen<LEN && inpos<n)
-      ins[slen++]=in[inpos++];
-    if (slen<1)
-      break;
-
-    // Find longest match in dict2. Try both upper and lower case.
-    int bi=256, bestmatch=0, bestmode=ESC, mode=ESC;
-    for (int i=0; i<=32; i+=32) {
-      for (int j=idx[ins[0]^i]; j<256 && dict2[j].s[0]>0
-           && dict2[j].s[1]==(ins[0]^i); ++j) {
-        if (dict2[j].s[0]<=slen && dict2[j].s[0]>bestmatch
-            && (mode=match(ins, dict2[j].s+1, dict2[j].s[0]))!=ESC) {
-          bestmatch=dict2[j].s[0];
-          bi=j;
-          bestmode=mode;
-        }
-      }
-    }
-
-    // Encode match
-    if (bi<256) {
-      if (bestmode==CAP) put(cap);
-      if (bestmode==UPPER) put(upper);
-      put(bi);
-      slen-=bestmatch;
-    }
-    else {  // encode escaped literal
-      bestmatch=1;
-      put(esc);
-      put(ins[0]);
-      --slen;
-    }
-    if (slen>0) memmove(ins, ins+bestmatch, slen);
-  }
-}
-#endif
 
 /*
 
@@ -5711,7 +5355,6 @@ class LZMA: public libzpaq::Reader {
   size_t dictSize;
   StringBuffer sout; // set dictSize
   int lc,lp,pb,fb;
-  bool wpfail;
   size_t n0;   // size of the block as it came (before the filters)
   bool fail;   // the stream does not fit or does not shrink: the caller stores the block
   void CompressLZMA();  // encode to buf
@@ -5748,7 +5391,7 @@ LZMA::LZMA(StringBuffer& inbuf, int args[], const unsigned* sap):
     in(inbuf.data()),
     n(inbuf.size()),
     rpos(0), wpos(0),level(args[2]/4),dictSize(size_t(1)<<(size_t(args[0]+20))),sout(dictSize),
-    lc(args[3]),lp(args[4]),pb(args[5]),fb(args[6]),wpfail(false) {
+    lc(args[3]),lp(args[4]),pb(args[5]),fb(args[6]) {
   assert(args[0]>=0 && args[0]<=11);
   assert(level>=0  && level<=9);
   // zpq-local: leave constructor lc/fb checks to the SDK after the store return.
@@ -5763,34 +5406,6 @@ LZMA::LZMA(StringBuffer& inbuf, int args[], const unsigned* sap):
   printf("Level: %d Dict: %x Parms: lc %d lp %d pb %d  fb %d state %dkb. Exe %d, WBPE %d\n",level,dictSize,lc,lp,pb,fb,(4+lplc+lplc/2),args[2]&1,args[2]&2);*/
   // e8e9 transform
   if (args[2]&1) e8e9(inbuf.data(), n);
-#ifdef GPL
-  // WBPE transform
-  else if (args[2]&2) {
-      int wpargs[9]={0};
-      wpargs[0]=args[0]; // mem
-      wpargs[2]=args[8]; // cap=1
-      StringBuffer wpbuf(dictSize);
-      wpbuf.write(0, 1);
-      wpbuf.resize(0);
-      WBPE wbpe(inbuf, wpargs);
-      int wc=0;
-      const int bs=1<<18;
-      StringBuffer rb(bs);
-      rb.write(0, bs);
-      while ((wc=wbpe.read((char*)rb.data(), bs))>0) {
-          if ((wpbuf.size()+wc)>=n) { // fail if larger then input
-              wpfail=true;
-              break;
-          }
-          wpbuf.write((char*)rb.data(), wc);
-      }
-      if (wpfail==false) {
-          inbuf.swap(wpbuf);
-          n=inbuf.size();
-          in=inbuf.data();
-      }
-  }
-#endif
   CompressLZMA();
 }
 
@@ -5821,7 +5436,6 @@ void LZMA::CompressLZMA() {
   int32_t flen=n;
   for (int i=0; i<4; i++)
       outb[i+LZMA_PROPS_SIZE]=(unsigned char)(flen>>(8*i)); // add file size so the decoder knows explicitly when the data ends
-  if (wpfail) outb[4+LZMA_PROPS_SIZE]=1;                    // set WBPE to failed state for ZPAQL model
   sout.resize(propsSize+4+destLen);
   wpos=sout.size();
   // This should not happen.
@@ -5887,9 +5501,9 @@ std::string makeConfig(const char* method, int args[]) {
   const bool dotext = args[1] == 10;
   const bool dobmp8 = args[1] == 11;
   const bool dopgm = args[1] == 12;
-#ifdef GPL
-  const bool wbpe = args[1] == 13;
-#endif
+  // Id 13 is retired and remains reserved so all later method ids stay stable.
+  if (args[1]==13) error("Unsupported method");
+  const bool dolxf = args[1] == 15;  // zpq-local: lxf pre-transform
   const bool lzma = args[1] == 14;
 
   if (lzma) {
@@ -5901,21 +5515,18 @@ std::string makeConfig(const char* method, int args[]) {
       // README). Block limit: the generated pcomp pm is args[0]+21, which
       // reaches 32 at args[0]=11, and stock zpaq v7.15 mis-decodes pm=32
       // LZMA archives (segment checksum failures, measured), so blocks above
-      // 2^10 MiB are rejected. WBPE (id 13) keeps the full 0..11 range: its
-      // model does not scale pm with the block and its x11 archives extract
-      // fine in stock zpaq (measured).
+      // 2^10 MiB are rejected.
       if (args[0]>10) error("LZMA block size must be 0..10");
       if (args[2]>9 || args[2]<0) error("invalid LZMA level");
       if (args[3]>8 || args[3]<0) error("invalid LZMA lc");
       if (args[4]>4 || args[4]<0) error("invalid LZMA lp");
       if (args[5]>4 || args[5]<0) error("invalid LZMA pb");
       if (args[6]>273 || args[6]<0) error("invalid LZMA fb");
-#ifdef GPL
-      if (args[7]>2 )               args[7]=0;  // doe8|wbpe
-#else
-      if (args[7]>1 )               args[7]=0;  // doe8
-#endif
-      args[2]=args[2]*4+args[7]; // level*2+doe8|wbpe
+      // zpq-local (WBPE removal): filter 0 (none) or 1 (E8E9) only; the
+      // former value 2 (WBPE) is retired.
+      if (args[7]<0 || args[7]>1)
+        error("Unsupported LZMA filter");
+      args[2]=args[2]*4+args[7]; // level*4+filter
       int lclp=(1<<(args[3]+args[4]));
       lclp=(4+lclp+lclp/2);
       int state=lg(lclp*1024);
@@ -6427,68 +6038,6 @@ std::string makeConfig(const char* method, int args[]) {
       "            a=*b out b++\n"
       "          forever\n"
       "        endif\n";
-#ifdef GPL
-    } else if (args[2]&2) {
-    pcomp+=
-     "         a=r 38 a== 1 ifl b=0 d=r 20        (WBPE failed, just output to file)\n"
-      "        do     \n"
-      "            a=*b out b++\n"
-      "            a=b\n"
-      "        a<d while\n"
-      "        elsel a=0 r=a 1 r=a 2 r=a 3 r=a 21 a=r 23 r=a 37\n"
-      /*"        (read header)\n"*/
-      "       b=r 21 a=*b r=a 4 b++ (esc)\n"
-      "       a=*b r=a 5 b++        (cap)\n"
-      "       a=*b r=a 6 b++        (upper)\n"
-      "       a=b r=a 21 \n"
-      "       do b=r 21 d=*b b++ a=b r=a 21        (d=read byte, pos++)\n"
-      "           a=r 37 c=a b=r 2 a+=b b=a *b=d   (dict[r1*256+r2]=d)\n"
-      "           d=*c                             (string lenght)\n"
-      "           a=r 2 a==d if                    (r2==dict[r1*256])\n"
-      "               a=r 1 a++ r=a 1 a<<= 8       (r1++)\n"
-      "               b=r 23 a+=b r=a 37           (c=dict[r1*256])\n"
-      "               a=0 r=a 2                    (r2=0) \n"
-      "           else \n"
-      "                a++ r=a 2\n"
-      "           endif\n"
-      "           a=r 1 a> 255 if \n"
-      "               a= 4 r=a 3 a= 1 r=a 1        (header done)\n"
-      "           endif \n"
-      "        a=r 3 a< 4 while \n"
-      /*"        (decode file)\n"*/
-      "        b=r 21 do  d=*b b++ \n"
-      "        a=r 1 a== 2 if               (ESC)\n"
-      "           a=d out a= 1 r=a 1        (out char, set TEXT=1)\n"
-      "        else \n"
-      "          a=r 4 a==d if              (mode ESC=2)\n"
-      "           a= 2 r=a 1\n"
-      "        else\n"
-      "            a=r 5 a==d if            (mode CAP=3) \n"
-      "              a= 3 r=a 1\n"
-      "            else\n"
-      "                a=r 6 a==d if        (mode UPPER=4)\n"
-      "                    a= 4 r=a 1\n"
-      "                else\n"
-      "                    a=d a<<= 8 d=r 23 a+=d c=a  (r3=char*256)\n"
-      "                    a++ d=a          (r7=r9+1 (string start))\n"
-      "                    a=*c             (string lenght) \n"
-      "                    a+=d c=d         (r8 (string end))\n"
-      "                    d=a do           (out string)\n"
-      "                        a=r 1 a== 1 a=*c ifnot  (TEXT?)  \n"
-      "                            a^= 32 \n"
-      "                        endif\n"
-      "                        c++ out\n"
-      "                        a=r 1 a== 3 if  (CAP? to TEXT)\n"
-      "                           a= 1 r=a 1\n"
-      "                        endif\n"
-      "                        a=c\n"
-      "                    a<d while\n"
-      "                    a= 1 r=a 1\n"
-      "                endif\n"
-      "            endif\n"
-      "        endif endif\n"
-      "    a=b d=r 20 a<d while endif\n";
-#endif
     } else {
     pcomp+=
       "        b=0 d=r 20                  (output dictionary to file)\n"
@@ -6501,78 +6050,15 @@ std::string makeConfig(const char* method, int args[]) {
       "        a= 3 r=a 24                 (end decode)\n"
       "    halt\n"
       "end";
-#ifdef GPL
-  } else if (wbpe) {
+  } else if (dolxf) {
   level=4;
-    hdr="comp 9 16 0 16 ";
-      pcomp=
-      "pcomp wbpe c ; (c - capital, e - no capital)\n"
-      "    a> 255 ifnotl\n"
-      "        d=a \n"
-      "        a=r 3\n"
-      /*"        (read header)\n"*/
-      "        a< 4 if\n"
-      "            a== 0 if\n"
-      "                a=d r=a 4 a= 1 r=a 3           (esc)\n"
-      "            else \n"
-      "                a== 1 if\n"
-      "                    a=d r=a 5 a= 2 r=a 3       (cap) \n"
-      "                else \n"
-      "                    a== 2 if\n"
-      "                        a=d r=a 6 a= 3 r=a 3   (upper)\n"
-      "                    else\n"
-      "                        a=c b=r 2 a+=b b=a *b=d           (dict[r1*256+r2]=d)\n"
-      "                        d=*c                              (string lenght)\n"
-      "                        a=r 2 a==d if                     (r2==dict[r1*256])\n"
-      "                            a=r 1 a++ r=a 1               (r1++)\n"
-      "                            a<<= 8 c=a a=0 r=a 2          (c=dict[r1*256], r2=0)\n"
-      "                        else \n"
-      "                            a++ r=a 2\n"
-      "                        endif\n"
-      "                        a=r 1 a> 255 if \n"
-      "                            a= 4 r=a 3 a= 1 r=a 1         (header done)\n"
-      "                        endif \n"
-      "                    endif \n"
-      "                endif \n"
-      "            endif \n"
-      "            halt\n"
-      "        endif\n"
-      /*"        (decode file)\n"*/
-      "        a=r 1 a== 2 a=d if               (ESC)\n"
-      "            out  a= 1 r=a 1      (out char, set TEXT=1)\n"
-      "            halt\n"
-      "        endif\n"
-      "        b=r 4 a==b if                (mode ESC=2)\n"
-      "           a= 2 r=a 1\n"
-      "        else\n"
-      "            b=r 5 a==b if            (mode CAP=3) \n"
-      "              a= 3 r=a 1\n"
-      "            else\n"
-      "                b=r 6 a==b if        (mode UPPER=4)\n"
-      "                    a= 4 r=a 1\n"
-      "                else\n"
-      "                    a<<= 8 c=a       (r3=char*256)\n"
-      "                    a++ b=a          (r7=r9+1 (string start))\n"
-      "                    a=*c             (string lenght) \n"
-      "                    a+=b             (r8 (string end))\n"
-      "                    c=a do           (out string)\n"
-      "                        a=r 1 a== 1 a=*b ifnot  (TEXT?)  \n"
-      "                            a^= 32  \n"
-      "                        endif\n"
-      "                        b++ out\n"
-      "                        a=r 1 a== 3 if  (CAP? to TEXT)\n"
-      "                           a= 1 r=a 1\n"
-      "                        endif\n"
-      "                        a=b\n"
-      "                    a<c while\n"
-      "                    a= 1 r=a 1\n"
-      "                endif\n"
-      "            endif\n"
-      "        endif\n"
-      "    endif   \n"
-      "    halt\n"
-      "end";
-#endif
+  // zpq-local: lxf pre-transform (id 15). The header mirrors the lxf branch's
+  // stage generator: ph is the decoder hash table log+1, pm the ring window
+  // log. The token model continues in the method string's CM grammar
+  // (lxf_chain() for the auto-selected form).
+  LxfParams lp=lxf_params(args);
+    hdr="comp 9 16 "+itos(lp.H+1)+" "+itos(lp.W)+" ";
+    pcomp="pcomp lxf ;\n"+lxf_pcomp(lp)+"end\n";
   } else if (dobmp8 || dopgm ){
      hdr="comp 17 17 0 3 19 (hh hm ph pm n)\n"
           "0 const 160\n"
@@ -7413,9 +6899,8 @@ std::string makeConfig(const char* method, int args[]) {
       pcomp="end\n";
   }
   else if (level==4 || level==5)
-  /* if (level==4) printf("WBPE\n");
-     else if (level==5) printf("LZMA\n");
-  */;
+  /* lxf (4) and LZMA (5): hdr/pcomp were generated above. */
+  ;
   else
     error("Unsupported method");
 
@@ -7703,8 +7188,7 @@ std::string makeConfig(const char* method, int args[]) {
       }
       hcomp+=" a= 0 a-- a>>= "+itos(32-v[2])+" b=a a=r 13 a>>= "+itos(v[3])+" a&=b hashd\n";
       ++ncomp;
-     if (level==4) hdr="comp 11 16 0 16 "; // wbpe
-     else hdr="comp 11 16 0 0 ";
+     hdr="comp 11 16 0 0 ";
     }
 
   }
@@ -7712,6 +7196,36 @@ std::string makeConfig(const char* method, int args[]) {
 
   return hdr+itos(ncomp)+"\n"+comp+hcomp+"halt\n"+pcomp;
 
+}
+
+// zpq-local: encode one block with lxf into dst (the token stream), the same
+// adapter as the lxf branch. Returns 0 on success, 1 if the tokens do not
+// shrink the input (the caller selects its fallback method), 2 if the
+// encoder's output bound was exceeded.
+static int lxf_stage_encode_params(StringBuffer* src, StringBuffer* dst,
+                                   const LxfParams& p) {
+  size_t n=src->size();
+  libzpaq::Array<uint32_t> tab;
+  libzpaq::Array<unsigned char> ring;
+  tab.resize(1u<<p.H);
+  ring.resize(1u<<p.W);
+  size_t cap=lxf_bound(n,p);
+  dst->setLimit(cap);
+  size_t tok=0;
+  if (!lxf_encode_into((const unsigned char*)src->data(),n,
+                       (unsigned char*)dst->data(),cap,p,&tab[0],&ring[0],&tok))
+    return 2;
+  if (tok>=n) {  // no shrink: let the caller select its fallback method
+    dst->resize(0);
+    return 1;
+  }
+  dst->resize(tok);
+  return 0;
+}
+
+static int lxf_stage_encode(StringBuffer* src, StringBuffer* dst,
+                            const int args[]) {
+  return lxf_stage_encode_params(src, dst, lxf_params(args));
 }
 
 // Compress from in to out in 1 segment in 1 block using the algorithm
@@ -7889,14 +7403,6 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
                 method+=",14,7,"+itos(8/(lp>2?2:lp))+","+itos(lp/(lowP>=256?2:1))+","+itos(lp-(lowP>12?1:0))+",128";
         } else if (type<60)                       // faster if barely compressible
             method+=",14,6,5,0,0,128";
-#ifdef GPL
-        else if (type>=910 && (type&1))
-            method+=",13ci2,6n1,24,8,3,1a24,1,1t";          // WBPE+CM
-        else  if (type>=400 && (type&1))
-            method+=",14,7,8,0,"+itos(lowP?1:0)+",144,2,1"; // WBPE(CAP)+LZMA for text
-        else  if (type>=400 && (info&255)==255 && special==0)
-            method+=",14,7,8,0,"+itos(lowP?1:0)+",144,2,1"; // WBPE(CAP)+LZMA for text
-#endif
         else  if (type>=440)
             if (lowP && (type&1)==0)
                 method+=",14,7,5,1,1,128";
@@ -7990,12 +7496,6 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
         method+=","+itos(1+doe8)+",4,0,3"+htsz;
       else if (type<48)
         method+=","+itos(2+doe8)+",5,0,7"+sasz+"1c0,0,511";
-#ifdef GPL
-      else if (type>480 && type<900 && ((type&1) || (info&255)>240) && special==0 && doIndirect) {
-        method+=","+itos(13); // WBPE
-        method+="ci2,3,2n1,24,8,3,1a24,1,1ts16,20,255";
-      }
-#endif
        else if (type<900) {
         method+=","+itos(doe8);
         if (type&1) { //text
@@ -8166,7 +7666,7 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   config=makeConfig(method.c_str(), args);
   assert(n<=(0x100000u<<args[0])-4096);
   // LZMA: the stream is made now, before the header of the block is written, and on a copy
-  // (E8E9 and WBPE work in place). If it does not fit or does not shrink the block is stored
+  // (E8E9 works in place). If it does not fit or does not shrink the block is stored
   StringBuffer lzin;
   LZMA* lzma=nullptr;
   if (args[1]==14) {
@@ -8177,6 +7677,23 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
       lzma=nullptr;
       lzin.reset();
       method="0"+itos(arg0)+",0";
+      config=makeConfig(method.c_str(), args);
+    }
+  }
+  // zpq-local: lxf pre-transform (id 15). The token stream is coded by the
+  // model named in the method string (lxf_chain() for the tuned form). If
+  // the tokens do not shrink the block, an explicit method is rewritten with
+  // transform 0 (drop only the transform, keep the model) and the raw bytes
+  // are coded instead - the same fallback as the lxf branch.
+  StringBuffer lxtok;
+  if (args[1]==15) {
+    int rc=lxf_stage_encode(in, &lxtok, args);
+    if (rc!=0) {
+      size_t first=1;
+      while (first<method.size() && isdigit(method[first])) ++first;
+      size_t second=first+1;
+      while (second<method.size() && isdigit(method[second])) ++second;
+      method=method.substr(0,first+1)+"0"+method.substr(second);
       config=makeConfig(method.c_str(), args);
     }
   }
@@ -8196,13 +7713,10 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
     co.setInput(&lz);
     co.compress();
   }
-#ifdef GPL
-  else if (args[1]==13) {  // WBPE
-    WBPE wbpe(*in, args);
-    co.setInput(&wbpe);
-    co.compress();         // This seems safe, even for incompressible data as WBPE can expand input data
+  else if (args[1]==15) {  // zpq-local: lxf tokens coded by the CM model
+    co.setInput(&lxtok);
+    co.compress();
   }
-#endif
   else if (args[1]==14) {  // LZMA
     co.setInput(lzma);
     co.compress();

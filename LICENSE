@@ -7,8 +7,8 @@ domain dedication in section 1; see section 2.
 
 1. zpq's own code
 
-The files zpq.cpp, Makefile, README.md, .gitignore and this LICENSE file are
-released into the public domain:
+The files zpq.cpp, lxf.h, Makefile, README.md, .gitignore and this LICENSE
+file are released into the public domain:
 
 This is free and unencumbered software released into the public domain.
 
@@ -43,10 +43,7 @@ For more information, please refer to <https://unlicense.org>
       Exceptions. Full text: lib/libsais.LICENSE
 
   lib/libzpaq.h, lib/libzpaq.cpp
-      libzpaq 7.15.10f, (C) Matt Mahoney, public domain, except:
-        - WBPE (class WBPE, enabled by "#define GPL" in lib/libzpaq.cpp):
-          (C) 2011 Dell Inc., written by Matt Mahoney, GPL-3;
-          https://www.gnu.org/licenses/gpl-3.0.html
+      libzpaq 7.15.10f, (C) Matt Mahoney, public domain; third-party notices:
         - AES code from libtomcrypt 1.17 (Tom St. Denis), public domain
         - Salsa20/8 Scrypt code (D. Bernstein), public domain
         - suffix array construction: originally libdivsufsort (Yuta Mori, MIT),
@@ -58,11 +55,6 @@ For more information, please refer to <https://unlicense.org>
 
 3. What this means for binaries
 
-  With the default configuration ("#define GPL" enabled in lib/libzpaq.cpp) the
-  WBPE filter is compiled in, so a binary built from these sources is a
-  combined work containing GPL-3 code and must be distributed under GPL-3.
-  The zpq code and the public domain / Apache-2.0 parts keep their own terms.
-
-  Commenting out "#define GPL" builds without WBPE: such a binary contains
-  only public domain and Apache-2.0 (with LLVM exception) code and carries no
-  GPL obligation, but the WBPE filter option (F=2 in a method string) is gone.
+  The bundled sources contain public-domain code and libsais under Apache-2.0
+  with LLVM exceptions. Each component keeps its own terms; see the notices
+  above and lib/libsais.LICENSE.

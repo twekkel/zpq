@@ -37,14 +37,27 @@ zpq -m 0 big.bin                           # store only
 zpq -m 14,128,0 big.log                    # libzpaq default: LZ77, 16 MiB blocks
 zpq -m "x6.3ci1m" book.txt                 # BWT + order-0 CM + order-1 ISSE + MIX
 zpq -m "x4.3ci1" small.txt                 # BWT + CM + ISSE, 16 MiB blocks
-zpq -m "x6,14,9,3,0,2,273,2,1" access.log  # LZMA-9 + WBPE + capital, 64 MiB blocks
+zpq -m "x6,15,192,18,24,22" access.log   # lxf pre-transform + tuned token model
 zpq -m "x6,14,9,3,0,2,273,1,0" app.bin     # LZMA-9 + E8E9 (x86 code)
 zpq -m "x6,14,5,3,0,2,32,0,0" big.log      # LZMA-5, no filter
 ```
 
-`xN,14,L,lc,lp,pb,fb,F,G`: N = log2 block MiB (also LZMA dict size),
+`xN,14,L,lc,lp,pb,fb,F`: N = log2 block MiB (also LZMA dict size),
 L = LZMA level 0..9, lc/lp/pb = 0..8/0..4/0..4, fb = 5..273,
-F = 0 none / 1 E8E9 / 2 WBPE, G = WBPE capital transform 0/1.
+F = 0 none / 1 E8E9 (other filter values are errors; the former value 2,
+WBPE, is retired - transform id 13 is reserved and rejected for new
+compression, but old WBPE archives still decode via the ZPAQL pcomp
+carried in each block header).
+
+`xN,15,M,H,W,C` + CM commands: the lxf pre-transform (id 15) - an LZP-style
+token stream (fading hash h = h*M + c, table of 2^H entries, ring window of
+2^W bytes, chunk size 2^C) coded by the CM model named in the method string.
+M is 2..255 (default 192), H 8..24 (18), W 10..26 (24), C 12..26 (22); 0
+selects a field's default. The tuned model for token streams is
+`w2,65,26,223,191,0c0,1010,255i1c256ci1,1,1,1,1,2am10,4,1m16ts19t0`.
+If the tokens do not shrink the block, the transform is dropped and the raw
+bytes are coded by the same model. Example:
+`zpq -m "x4,15,192,18,24,22w2,65,26,223,191,0c0,1010,255i1c256ci1,1,1,1,1,2am10,4,1m16ts19t0" log.txt`.
 
 The block-size argument N is 0..11 for **every** `x...` method: values above
 11 are rejected as `invalid block size` (the block reader caps at 2^11 MiB;
@@ -53,9 +66,7 @@ the block header — `x12` LZMA archives failed stock zpaq with "M too big").
 For LZMA methods (`x...,14,...`) N is further limited to 0..10: the generated
 decoder declares pm=N+21, and stock zpaq v7.15 mis-decodes the pm=32 form
 (N=11) — zpq's own extraction still round-trips, but the archive is not
-portable. WBPE methods (`x...,13,...`) keep the full 0..11 range (their model
-does not scale pm with the block; `x11,13` archives extract fine in stock
-zpaq, measured).
+portable.
 
 Out-of-range LZMA parameters are parse errors (`invalid LZMA level/lc/lp/pb/fb`),
 not silent clamps. Exception: `fb 0..4` is accepted and clamps fast bytes to 5
@@ -126,7 +137,6 @@ type, instead of zpaq v7.15's full per-fragment analysis:
 * **zpaq / libzpaq:** (C) Matt Mahoney, public domain - https://www.mattmahoney.net/dc/zpaq.html
 * **zpaqf:** fork of zpaq v7.15 by Kaido Orav - https://github.com/kaitz/zpaqf (source of `lib/libzpaq.*`)
 * **LZMA SDK (`lib/liblzma/`):** public domain, (C) 2026 Igor Pavlov (7-Zip project)
-* **WBPE** (in libzpaq): (C) 2011 Dell Inc., written by Matt Mahoney, GPL v3
 * **libsais** (`lib/libsais.*`, replaces libdivsufsort in libzpaq): Apache-2.0 with LLVM exceptions, (C) 2021-2026 Ilya Grebnov - https://github.com/IlyaGrebnov/libsais
 
 ## License
