@@ -59,6 +59,23 @@ If the tokens do not shrink the block, the transform is dropped and the raw
 bytes are coded by the same model. Example:
 `zpq -m "x4,15,192,18,24,22w2,65,26,223,191,0c0,1010,255i1c256ci1,1,1,1,1,2am10,4,1m16ts19t0" log.txt`.
 
+### Auto-selection (levels 1-3)
+
+Bare level digits `-m1`..`-m3` consider lxf per block: the first 64 KiB is
+scored with the lxf encoder (tokens per 100 bytes), and a text-classified
+block scoring <= 25 switches to an lxf alternative derived from the block's
+own ordinary expansion - lxf+LZMA `xN,17,M,H,W,C;<filter-free LZMA base>`
+(level 3, LZMA bases), lxf+LZ77 `xN,16,M,H,W,C;<LZ77 base>` (LZ77 bases),
+or lxf+CM `xN,15,...`+lxf_chain() (other level-3 bases). The alternative
+must also pass whole-block gates: the encoded token ratio stays <= 25%,
+and composites need blocks >= 32 KiB and a token stream that itself
+scores <= 99 on a small-table rescan. Any rejected alternative restores the
+ordinary method; lxf+LZMA falls back to the raw LZMA base and then to store.
+On uniform log corpora this auto-selection typically wins 0.3-3% over the
+plain method (measured on 42 system logs). A trailing-`l` marker on an
+expanded digit method (`36,198,1,0,255l`) requests the same consideration
+with a fixed content type.
+
 The block-size argument N is 0..11 for **every** `x...` method: values above
 11 are rejected as `invalid block size` (the block reader caps at 2^11 MiB;
 before this check larger N silently wrote oversized memory declarations into

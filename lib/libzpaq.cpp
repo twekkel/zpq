@@ -7228,6 +7228,235 @@ static int lxf_stage_encode(StringBuffer* src, StringBuffer* dst,
   return lxf_stage_encode_params(src, dst, lxf_params(args));
 }
 
+// zpq-local (composites): lxf -> LZ77 (id 16) and lxf -> LZMA (id 17)
+// method forms, config generation, and the auto-selection viability gate.
+// Config generation is the string surgery from the lxf branch's early
+// history (proven byte-identical to its later composer by that branch's
+// own gates); auto-selection policy constants are inlined below (the lxf
+// branch keeps them in selector.h).
+static const int LXF_SCORE_MAX = 25;             /* sample token ratio gate */
+static const size_t LXF_SAMPLE_MAX = 64*1024;    /* bytes scored per block */
+static const size_t LXF_COMPOSITE_MIN_BLOCK = 32*1024; /* amortize decoders */
+static const int LXF_COMPOSITE_SECOND_MAX = 99;  /* token rescan ratio cap */
+
+struct LxfLz77Method {
+  int blockLog;
+  LxfParams lxf;
+  std::string base;
+};
+struct LxfLzmaMethod {
+  int blockLog;
+  LxfParams lxf;
+  std::string base;
+};
+
+static bool lxf_composite_prefix(const char* method, int wanted_id) {
+  int n=0, id=0;
+  return method && method[0]=='x' &&
+         sscanf(method, "x%d,%d", &n, &id)==2 && id==wanted_id;
+}
+
+// zpq-local: parse the composite prefix and reject malformed base separators.
+static bool parseLxfLz77Method(const char* method, LxfLz77Method* out) {
+  int n=0, id=0, M=0, H=0, W=0, C=0, used=0;
+  if (!lxf_composite_prefix(method, 16)) return false;
+  if (sscanf(method, "x%d,%d,%d,%d,%d,%d%n",
+             &n, &id, &M, &H, &W, &C, &used)!=6 ||
+      method[used]!=';' || !method[used+1] ||
+      strchr(method+used+1, ';'))
+    error("lxf+LZ77: malformed composite method");
+  if (n<0 || n>11) error("lxf+LZ77: invalid block size");
+  int args[9]={0};
+  args[2]=M; args[3]=H; args[4]=W; args[5]=C;
+  out->blockLog=n;
+  out->lxf=lxf_params(args);
+  out->base=method+used+1;
+  return true;
+}
+
+static bool parseLxfLzmaMethod(const char* method, LxfLzmaMethod* out) {
+  int n=0, id=0, M=0, H=0, W=0, C=0, used=0;
+  if (!lxf_composite_prefix(method, 17)) return false;
+  if (sscanf(method, "x%d,%d,%d,%d,%d,%d%n",
+             &n, &id, &M, &H, &W, &C, &used)!=6 ||
+      method[used]!=';' || !method[used+1] ||
+      strchr(method+used+1, ';'))
+    error("lxf+LZMA: malformed composite method");
+  // zpq-local (hardening): the composite pcomp memory is MAX(n+20,W)+1 = 32
+  // at n=11, which stock zpaq v7.15 mis-decodes; cap at 10 (measured).
+  // lxf+LZ77 keeps the full 0..11 range (its pm=32 form extracts fine).
+  if (n<0 || n>10) error("lxf+LZMA: block size must be 0..10");
+  int args[9]={0};
+  args[2]=M; args[3]=H; args[4]=W; args[5]=C;
+  out->blockLog=n;
+  out->lxf=lxf_params(args);
+  out->base=method+used+1;
+  return true;
+}
+
+// zpq-local: auto mode checks the whole-block ratio as well as the cheap
+// sample score. LZ77/LZMA composites also need enough input to amortize their
+// decoder and a token stream that shrinks on a small-table rescan. Explicit
+// composites keep their original shrink-only failure policy.
+static bool lxf_buffer_rejected(int status, StringBuffer* buf, size_t n,
+                                bool automatic, int transform) {
+  if (status!=0) return true;  // soft reject (no shrink)
+  if (!automatic || n==0) return false;
+  size_t tokens=buf->size();
+  if (tokens*100>n*LXF_SCORE_MAX) return true;
+  if (transform!=15) {
+    if (n<LXF_COMPOSITE_MIN_BLOCK) return true;
+    // lxf_score_sample() encodes every byte passed; this is a whole-token
+    // rescan with the same small tables used for the initial sample score.
+    if (lxf_score_sample((const unsigned char*)buf->data(),tokens)>
+        LXF_COMPOSITE_SECOND_MAX) return true;
+  }
+  return false;
+}
+
+static std::string makeLxfLz77Config(const LxfLz77Method& c, int args[]) {
+  std::string base=makeConfig(c.base.c_str(), args);
+  if ((args[1]!=1 && args[1]!=2) || args[0]!=c.blockLog)
+    error("lxf+LZ77: base must be variable-bit or byte-LZ77 with the same block size");
+
+  // Preserve COMP/HCOMP's mode and memory fields; replace only PCOMP ph/pm.
+  size_t p=0;
+  for (int i=0; i<3; ++i) {
+    p=base.find(' ', p);
+    if (p==std::string::npos) error("lxf+LZ77: malformed base config");
+    ++p;
+  }
+  std::string modelHeader=base.substr(0, p);
+  for (int i=0; i<2; ++i) {
+    p=base.find(' ', p);
+    if (p==std::string::npos) error("lxf+LZ77: malformed base config");
+    ++p;
+  }
+  size_t pc=base.rfind("\npcomp ");
+  if (pc==std::string::npos || pc<p || base.size()<4 ||
+      base.compare(base.size()-4, 4, "end\n")!=0)
+    error("lxf+LZ77: malformed base PCOMP");
+  ++pc;  // point to 'p' in pcomp
+  size_t bodyStart=base.find('\n', pc);
+  if (bodyStart==std::string::npos) error("lxf+LZ77: malformed base PCOMP");
+  ++bodyStart;
+  size_t bodyEnd=base.size()-4;
+  std::string body=base.substr(bodyStart, bodyEnd-bodyStart);
+
+  // Both LZ77 inverses normally write their intermediate bytes to the final
+  // output. Keep their history writes, but redirect those two outputs to the
+  // buffered lxf inverse installed at EOF below.
+  const std::string outLine="\n out\n";
+  int outputs=0;
+  size_t q=0;
+  while ((q=body.find(outLine, q))!=std::string::npos) {
+    body.replace(q, outLine.size(), "\n");
+    ++outputs;
+  }
+  if (outputs!=2) error("lxf+LZ77: unexpected LZ77 PCOMP");
+
+  const bool byte_lz77=args[1]==2;
+  const std::string eof=byte_lz77 ?
+      "  a> 255 if (at EOF decode e8e9 and output)\n"
+      "    b=0 c=0 d=0 a=0 r=a 1 r=a 2 (reset state)\n"
+      "  halt\n"
+      "  endif\n" :
+      "  a> 255 if\n"
+      "    a=0 b=0 c=0 d=0 r=a 1 r=a 2 r=a 3 r=a 4\n"
+      "    halt\n"
+      "  endif\n";
+  size_t ep=body.find(eof);
+  if (ep==std::string::npos) error("lxf+LZ77: unexpected LZ77 EOF path");
+  std::string replacement=
+      "  r=a 22\n"  // preserve the input byte across one-time initialization
+      "  a=r 21  a== 0  if\n"
+      "    a= 1  r=a 21\n";
+  // Reserve M[0..2^W) for the lxf ring. Byte-LZ77 keeps its output pointer
+  // in b; variable-bit LZ77 keeps it in r4. Token bytes start above the ring.
+  replacement+=byte_lz77 ?
+      "    a= 1  a<<= "+itos(c.lxf.W)+"  b=a\n" :
+      "    a= 1  a<<= "+itos(c.lxf.W)+"  r=a 4\n";
+  replacement+=
+      "  endif\n"
+      "  a=r 22\n"
+      "  a> 255 ifl (at EOF decode buffered lxf)\n";
+  replacement+=byte_lz77 ? "    a=b  r=a 16\n" : "    a=r 4  r=a 16\n";
+  replacement+="    a= 1  a<<= "+itos(c.lxf.W)+"  r=a 17\n";
+  replacement+=lxf_pcomp_buffered(c.lxf);
+  replacement+="  endif\n";
+  replacement+="  a=r 22\n";
+  body.replace(ep, eof.size(), replacement);
+
+  const int pm=MAX(args[0]+20, c.lxf.W)+1;
+  std::string config=modelHeader+itos(c.lxf.H+1)+" "+itos(pm)+" ";
+  config+=base.substr(p, pc-p);  // component count, COMP/HCOMP, and halt
+  config+="pcomp lxf_lzpre ;\n"+body+"end\n";
+  return config;
+}
+
+static std::string makeLxfLzmaConfig(const LxfLzmaMethod& c, int args[]) {
+  std::string base=makeConfig(c.base.c_str(), args);
+  if (args[1]!=14 || args[0]!=c.blockLog || args[7]!=0)
+    error("lxf+LZMA: base must be filter-free LZMA with the same block size");
+
+  // Preserve COMP/HCOMP and replace only PCOMP ph/pm. LZMA's probability
+  // memory and compressed-data area are reused by the buffered lxf inverse.
+  size_t p=0;
+  for (int i=0; i<3; ++i) {
+    p=base.find(' ', p);
+    if (p==std::string::npos) error("lxf+LZMA: malformed base config");
+    ++p;
+  }
+  std::string modelHeader=base.substr(0, p);
+  size_t phEnd=base.find(' ', p);
+  if (phEnd==std::string::npos) error("lxf+LZMA: malformed base config");
+  int basePh=atoi(base.substr(p, phEnd-p).c_str());
+  p=phEnd+1;
+  p=base.find(' ', p);
+  if (p==std::string::npos) error("lxf+LZMA: malformed base config");
+  ++p;
+
+  size_t pc=base.rfind("\npcomp ");
+  if (pc==std::string::npos || pc<p) error("lxf+LZMA: malformed base PCOMP");
+  ++pc;
+  size_t bodyStart=base.find('\n', pc);
+  if (bodyStart==std::string::npos) error("lxf+LZMA: malformed base PCOMP");
+  ++bodyStart;
+  size_t bodyEnd=base.size();
+  if (bodyEnd>=4 && base.compare(bodyEnd-4, 4, "end\n")==0)
+    bodyEnd-=4;
+  else if (bodyEnd>=3 && base.compare(bodyEnd-3, 3, "end")==0)
+    bodyEnd-=3;
+  else
+    error("lxf+LZMA: malformed base PCOMP end");
+  std::string body=base.substr(bodyStart, bodyEnd-bodyStart);
+
+  // Suppress LZMA's final dictionary output. Its decoded lxf tokens remain
+  // in M[0..r20), and CM EOF transfers them to the buffered lxf inverse.
+  const std::string outputLoop=
+      "        b=0 d=r 20                  (output dictionary to file)\n"
+      "        do     \n"
+      "            a=*b out b++\n"
+      "            a=b\n"
+      "        a<d while\n";
+  size_t op=body.find(outputLoop);
+  if (op==std::string::npos) error("lxf+LZMA: unexpected base output path");
+  std::string replacement=
+      "        a=r 20  r=a 16\n"
+      "        a= 0  r=a 17\n";
+  // r23 is LZMA's dictionary size and becomes the lxf ring base. The old
+  // compressed-data area is dead at CM EOF and can be reused as the ring.
+  replacement+=lxf_pcomp_buffered(c.lxf, true, true);
+  body.replace(op, outputLoop.size(), replacement);
+
+  const int ph=MAX(basePh, c.lxf.H+1);
+  const int pm=MAX(args[0]+20, c.lxf.W)+1;
+  std::string config=modelHeader+itos(ph)+" "+itos(pm)+" ";
+  config+=base.substr(p, pc-p);
+  config+="pcomp lxf_lzma ;\n"+body+"end\n";
+  return config;
+}
+
 // Compress from in to out in 1 segment in 1 block using the algorithm
 // descried in method. If method begins with a digit then choose
 // a method depending on type. Save filename and comment
@@ -7269,6 +7498,22 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
     special = arg[3];
     info = arg[4];
   }
+
+  // zpq-local (auto-lxf): eligibility for this block. Bare level digits
+  // arrive expanded by the frontend (zpq.cpp norm_method), so any digit
+  // method of level 1..3 carries the frontend's content type; the trailing
+  // 'l' marker form ("...255l") keeps a user-fixed type. The sample token
+  // ratio is scored per block on the first 64 KiB.
+  const int level_digit = isdigit(method[0]) ? method[0]-'0' : -1;
+  const bool marker_lxf = lxf_auto_requested(method.c_str());
+  if (marker_lxf) method.erase(method.size()-1);
+  const bool allow_lxf = marker_lxf ||
+      (level_digit>=1 && level_digit<=3 && isdigit(method[0]));
+  int lxf_score=101;
+  if (allow_lxf && (type&1))
+    lxf_score=lxf_score_sample(in->data(),
+        n<LXF_SAMPLE_MAX ? n : LXF_SAMPLE_MAX);
+  const bool use_lxf = allow_lxf && (type&1) && lxf_score<=LXF_SCORE_MAX;
 
   // Get hash of input
   libzpaq::SHA1 sha1;
@@ -7660,16 +7905,83 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
       }
     }
   }
+  // zpq-local (auto-lxf): select the composite only after the ordinary
+  // zpaqf selector has expanded. Keep that exact method as the encoder-side
+  // fallback. Filter-free LZMA bases at level 3 take lxf+LZMA (17), LZ77
+  // bases take lxf+LZ77 (16), other level-3 bases take lxf+CM (15).
+  std::string normal_method;
+  if (use_lxf) {
+    normal_method=method;
+    int probe[9]={0};
+    makeConfig(normal_method.c_str(), probe);
+    if (probe[0]==arg0 && level_digit==3) {
+      if (probe[1]==14 && probe[7]==0)
+        method=lxf_auto_composite_method(17, arg0, n, normal_method);
+      else
+        method=lxf_auto_method(arg0, n);
+    }
+    else if (probe[0]==arg0 && (probe[1]==1 || probe[1]==2))
+      method=lxf_auto_composite_method(16, arg0, n, normal_method);
+  }
+
   // Compress
   std::string config;
   int args[9]={0};
-  config=makeConfig(method.c_str(), args);
+  LxfLz77Method comp_lz77;
+  LxfLzmaMethod comp_lzma;
+  const bool composite_lz77=parseLxfLz77Method(method.c_str(), &comp_lz77);
+  const bool composite_lzma=!composite_lz77 &&
+      parseLxfLzmaMethod(method.c_str(), &comp_lzma);
+  if (composite_lz77)
+    config=makeLxfLz77Config(comp_lz77, args);
+  else if (composite_lzma)
+    config=makeLxfLzmaConfig(comp_lzma, args);
+  else
+    config=makeConfig(method.c_str(), args);
   assert(n<=(0x100000u<<args[0])-4096);
   // LZMA: the stream is made now, before the header of the block is written, and on a copy
   // (E8E9 works in place). If it does not fit or does not shrink the block is stored
   StringBuffer lzin;
   LZMA* lzma=nullptr;
-  if (args[1]==14) {
+  // zpq-local (composites): lxf runs first; a rejected composite restores
+  // its base method (and, for lxf+LZMA, the ordinary LZMA path below may
+  // still fall back to store).
+  StringBuffer lxfbuf;
+  LZBuffer* lz77=nullptr;
+  bool composite_active=composite_lz77;
+  bool lzma_composite_active=composite_lzma;
+  if (composite_active) {
+    int st=lxf_stage_encode_params(in, &lxfbuf, comp_lz77.lxf);
+    if (st==2) error("lxf: encoding failed or output overflow");
+    if (lxf_buffer_rejected(st, &lxfbuf, n, allow_lxf, 16)) {
+      lxfbuf.resize(0);
+      composite_active=false;
+      method=comp_lz77.base;
+      config=makeConfig(method.c_str(), args);
+    } else {
+      lz77=new LZBuffer(lxfbuf, args);
+    }
+  }
+  if (lzma_composite_active) {
+    int st=lxf_stage_encode_params(in, &lxfbuf, comp_lzma.lxf);
+    if (st==2) error("lxf: encoding failed or output overflow");
+    if (lxf_buffer_rejected(st, &lxfbuf, n, allow_lxf, 17)) {
+      lxfbuf.resize(0);
+      lzma_composite_active=false;
+      method=comp_lzma.base;
+      config=makeConfig(method.c_str(), args);
+    } else {
+      lzma=new LZMA(lxfbuf, args);
+      if (lzma->failed()) {
+        delete lzma;
+        lzma=nullptr;
+        lzma_composite_active=false;
+        method=comp_lzma.base;
+        config=makeConfig(method.c_str(), args);
+      }
+    }
+  }
+  if (!lzma_composite_active && args[1]==14) {
     lzin.write(in->c_str(), n);
     lzma=new LZMA(lzin, args);
     if (lzma->failed()) {
@@ -7681,19 +7993,23 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
     }
   }
   // zpq-local: lxf pre-transform (id 15). The token stream is coded by the
-  // model named in the method string (lxf_chain() for the tuned form). If
-  // the tokens do not shrink the block, an explicit method is rewritten with
-  // transform 0 (drop only the transform, keep the model) and the raw bytes
-  // are coded instead - the same fallback as the lxf branch.
-  StringBuffer lxtok;
+  // model named in the method string (lxf_chain() for the tuned form). Auto
+  // selection restores the ordinary method on rejection; an explicit method
+  // is rewritten with transform 0 (drop only the transform, keep the model).
   if (args[1]==15) {
-    int rc=lxf_stage_encode(in, &lxtok, args);
-    if (rc!=0) {
-      size_t first=1;
-      while (first<method.size() && isdigit(method[first])) ++first;
-      size_t second=first+1;
-      while (second<method.size() && isdigit(method[second])) ++second;
-      method=method.substr(0,first+1)+"0"+method.substr(second);
+    int st=lxf_stage_encode(in, &lxfbuf, args);
+    if (st==2) error("lxf: encoding failed or output overflow");
+    if (lxf_buffer_rejected(st, &lxfbuf, n, allow_lxf, 15)) {
+      lxfbuf.resize(0);
+      if (allow_lxf && !normal_method.empty())
+        method=normal_method;
+      else {
+        size_t first=1;
+        while (first<method.size() && isdigit(method[first])) ++first;
+        size_t second=first+1;
+        while (second<method.size() && isdigit(method[second])) ++second;
+        method=method.substr(0,first+1)+"0"+method.substr(second);
+      }
       config=makeConfig(method.c_str(), args);
     }
   }
@@ -7708,13 +8024,23 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   std::string cs=itos(n);
   if (comment) cs=cs+" "+comment;
   co.startSegment(filename, cs.c_str());
-  if (args[1]>=1 && args[1]<=7 && args[1]!=4) {  // LZ77 or BWT
+  if (composite_active) {  // zpq-local: LZ77 codes the lxf token stream
+    assert(lz77);
+    co.setInput(lz77);
+    co.compress();
+  }
+  else if (lzma_composite_active) {  // zpq-local: LZMA codes the lxf token stream
+    assert(lzma);
+    co.setInput(lzma);
+    co.compress();
+  }
+  else if (args[1]>=1 && args[1]<=7 && args[1]!=4) {  // LZ77 or BWT
     LZBuffer lz(*in, args);
     co.setInput(&lz);
     co.compress();
   }
   else if (args[1]==15) {  // zpq-local: lxf tokens coded by the CM model
-    co.setInput(&lxtok);
+    co.setInput(&lxfbuf);
     co.compress();
   }
   else if (args[1]==14) {  // LZMA
@@ -7741,6 +8067,10 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   if (lzma!=nullptr) {
       delete lzma;
       lzma=nullptr;
+  }
+  if (lz77!=nullptr) {  // zpq-local: release composite readers in input order
+      delete lz77;
+      lz77=nullptr;
   }
 }
 

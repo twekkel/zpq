@@ -80,6 +80,46 @@ static inline LxfParams lxf_cap_window(LxfParams p, size_t n) {
 
 
 
+
+/* Auto-lxf request forms (ported from the lxf branch; policy bounds are
+ * inlined here - the lxf branch keeps them in selector.h):
+ * bare digit levels '1'..'3' and the trailing-'l' marker on an expanded
+ * digit method request per-block lxf consideration. */
+#define LXF_AUTO_SUFFIX "l"
+
+static inline bool lxf_auto_level(char level) {
+  return level >= '1' && level <= '3';
+}
+
+static inline bool lxf_auto_requested(const char *method) {
+  size_t n = method ? strlen(method) : 0;
+  return n > 1 && lxf_auto_level(method[0]) &&
+         method[n - 1] == LXF_AUTO_SUFFIX[0];
+}
+
+/* Build an auto-selected method prefix. All zero args select the normal lxf
+ * defaults; only W is adapted to the actual block size. */
+static inline std::string lxf_auto_prefix(int transform, int blockLog, size_t n) {
+  int args[9] = {0};
+  LxfParams p = lxf_cap_window(lxf_params(args), n);
+  char buf[96];
+  snprintf(buf, sizeof buf, "x%d,%d,%d,%d,%d,%d",
+           blockLog, transform, p.M, p.H, p.W, p.chunkLog);
+  return std::string(buf);
+}
+
+static inline std::string lxf_auto_method(int blockLog, size_t n) {
+  return lxf_auto_prefix(15, blockLog, n) + lxf_chain();
+}
+
+/* Composite methods retain the ordinary expanded method after the semicolon
+ * so any encoder-side failure can restore that exact fallback. */
+static inline std::string lxf_auto_composite_method(int transform, int blockLog,
+                                                     size_t n,
+                                                     const std::string& base) {
+  return lxf_auto_prefix(transform, blockLog, n) + ";" + base;
+}
+
 /* dst capacity needed: matches never expand, overhead is 33 bytes/chunk.
  * Chunks can be cut short by the 240-distinct cap (min chunk 241 bytes),
  * so bound with the worst-case chunk count, not the nominal chunk size. */
@@ -335,6 +375,149 @@ static inline std::string lxf_pcomp(LxfParams p) {
        "    a=r 10  a==d\n"
        "  until\n"
        "  halt\n";
+  return s;
+}
+
+static inline std::string lxf_pcomp_buffered(LxfParams p, bool clearHash=false,
+                                              bool withRingBase=false) {
+  const std::string SH = "a<<= " + lxf_itos(32 - p.H) + "  a>>= " + lxf_itos(32 - p.H);
+  const std::string MU = "a*= " + lxf_itos(p.M);
+  const std::string RB = withRingBase ? "  c=r 23  a+=c" : "";
+  std::string s;
+  s += "  a= 1  a<<= " + lxf_itos(p.H) + "  r=a 11\n" /* lengths base */
+       "  a= 1  a<<= " + lxf_itos(p.W) + "  a-= 1  r=a 20\n" /* ring mask */
+       "  a= 0  r=a 0  r=a 1  r=a 2  r=a 3  r=a 4  r=a 5\n"
+       "  r=a 6  r=a 7  r=a 9  r=a 10  r=a 12  r=a 13  r=a 14  r=a 15\n"
+       "  d= 0\n";
+  if (clearHash) {
+    s += "  a= 1  a<<= " + lxf_itos(p.H) + "  r=a 24\n"
+         "  d= 0\n"
+         "  do\n"
+         "    a= 0  *d=a\n"
+         "    d++\n"
+         "    a=d  b=r 24  a==b\n"
+         "  until\n"
+         "  d= 0\n";
+  }
+  s += "  do\n"
+       "    a=r 1  r=a 18\n"                         /* dispatch state */
+       "    a=r 18  a== 3  ifl\n"                   /* copy a match */
+       "      a=r 12  d=a\n"
+       "      do\n"
+       "        a=d  b=r 9  a-=b  c=r 20  a&=c" + RB + "  b=a  a=*b\n"
+       "        out\n"
+       "        b=a\n"
+       "        a=r 0  " + SH + "\n"
+       "        d<>a  *d=a  d<>a\n"                 /* table[h] = pos */
+       "        a=r 0  " + MU + "  a+=b  r=a 0\n"
+       "        a=d  c=r 20  a&=c" + RB + "  c=a  *c=b\n"     /* ring[pos] = byte */
+       "        d++\n"
+       "        a=r 10  a==d\n"
+       "      until\n"
+       "      a=d  r=a 12\n"
+       "      a= 1  r=a 1\n"
+       "    endif\n"
+       "    a=r 18  a== 3  ifnotl\n"                /* otherwise read one byte */
+       "      a=r 17  b=r 16  a==b  if\n"
+       "        halt\n"
+       "      endif\n"
+       "      b=r 17  a=*b  r=a 15\n"
+       "      a=r 17  a+= 1  r=a 17\n"
+       "      a=r 1  r=a 18\n"
+       /* State 0: literal bitmap byte. */
+       "      a=r 18  a== 0  ifl\n"
+       "        a=r 15  b=a\n"
+       "        a= 0  r=a 14\n"
+       "        do\n"
+       "          a=b  c=r 14  a>>=c  a&= 1\n"
+       "          a== 0  ifl\n"                       /* absent byte */
+       "            a=r 3  a== 0  if\n"
+       "              a= 0  r=a 13\n"
+       "            else\n"
+       "              a=r 3  a+= 1  r=a 13\n"
+       "            endif\n"
+       "            a=r 2  a<<= 3  c=r 14  a+=c  c=a\n"
+       "            a=r 11  a+=c  d=a\n"
+       "            a=r 13  *d=a\n"
+       "            a=r 3  a+= 1  r=a 3\n"
+       "            a=r 2  a<<= 3  c=r 14  a+=c  r=a 4\n"
+       "          elsel\n"                            /* present literal */
+       "            a=r 2  a<<= 3  c=r 14  a+=c  c=a\n"
+       "            a=r 11  a+=c  d=a\n"
+       "            a= 255  *d=a\n"
+       "          endif\n"
+       "          a=r 14  a+= 1  r=a 14\n"
+       "          a=r 14  a== 8\n"
+       "        until\n"
+       "        a= 0  r=a 14\n"
+       "        a=r 2  a+= 1  r=a 2\n"
+       "        a=r 2  a== 32  ifl\n"
+       "          a=r 11  c=r 4  a+=c  d=a\n"
+       "          a= 1  *d=a\n"                       /* LONG marker */
+       "          a=r 3  a-= 1  r=a 5\n"             /* maxShort */
+       "          a= 1  r=a 1\n"
+       "          a=r 12  d=a\n"
+       "          a= 0  r=a 2  r=a 3  r=a 4\n"
+       "        endif\n"
+       "      endif\n"
+       /* State 1: token byte. */
+       "      a=r 18  a== 1  ifl\n"
+       "        a=r 15  b=a\n"
+       "        a=r 12  d=a\n"
+       "        a=r 11  a+=b  d=a  a=*d\n"           /* lengths[token] */
+       "        c=a  a=r 12  d=a  a=c  r=a 19\n"
+       "        a=r 19  a== 255  ifl\n"              /* literal */
+       "          a=b  out\n"
+       "          a=r 0  " + SH + "\n"
+       "          d<>a  *d=a  d<>a\n"
+       "          a=r 0  " + MU + "  a+=b  r=a 0\n"
+       "          a=d  c=r 20  a&=c" + RB + "  c=a  *c=b\n"
+       "          d++\n"
+       "          a=d  r=a 12\n"
+       "        endif\n"
+       "        a=r 19  a== 0  ifl\n"                /* EOC */
+       "          a= 0  r=a 1  r=a 2  r=a 3  r=a 4  r=a 14\n"
+       "          a=r 12  d=a\n"
+       "        endif\n"
+       "        a=r 19  a== 1  ifl\n"                /* LONG -> varint */
+       "          a= 2  r=a 1\n"
+       "          a= 0  r=a 6  r=a 7\n"
+       "          a=r 12  d=a\n"
+       "        endif\n"
+       "        a=r 19  a> 1  ifl\n"                 /* short match, not literal */
+       "          a=r 19  a== 255  ifnotl\n"
+       "            b=r 19\n"
+       "            a=r 12  d=a  c=d\n"
+       "            a=r 0  " + SH + "\n"
+       "            d=a  a=*d\n"                     /* ref = table[h] */
+       "            d=a  a=c  a-=d  r=a 9\n"         /* distance */
+       "            a=c  a+=b  r=a 10\n"             /* end = pos+len */
+       "            d=c\n"
+       "            a= 3  r=a 1\n"
+       "          endif\n"
+       "        endif\n"
+       "      endif\n"
+       /* State 2: ULEB128 match-length excess. */
+       "      a=r 18  a== 2  ifl\n"
+       "        a=r 15  c=a\n"
+       "        a&= 127\n"
+       "        b=r 7  a<<=b\n"
+       "        b=r 6  a+=b  r=a 6\n"
+       "        a=r 7  a+= 7  r=a 7\n"
+       "        a=c  a&= 128  a== 0  ifl\n"          /* last varint byte */
+       "          a=r 5  b=r 6  a+=b\n"
+       "          b=a\n"
+       "          a=r 12  d=a  c=d\n"
+       "          a=r 0  " + SH + "\n"
+       "          d=a  a=*d\n"
+       "          d=a  a=c  a-=d  r=a 9\n"
+       "          a=c  a+=b  r=a 10\n"
+       "          d=c\n"
+       "          a= 3  r=a 1\n"
+       "        endif\n"
+       "      endif\n"
+       "    endif\n"
+       "  forever\n";
   return s;
 }
 
