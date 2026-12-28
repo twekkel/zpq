@@ -27,6 +27,11 @@ See libzpaq.h for additional documentation.
 #include <string.h>
 #include <string>
 #include <vector>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <thread>
 #include <stdio.h>
 
 // zpq-local: lxf pre-transform (public domain, see ../lxf.h). Transform id 13
@@ -3016,8 +3021,270 @@ void Compressor::endBlock() {
 
 /////////////////////////// compress() ///////////////////////
 
-void compress(Reader* in, Writer* out, const char* method,
-              const char* filename, const char* comment, bool dosha1) {
+// zpq-local: worker-local error propagation and bounded block coordinator.
+// The application error() callback calls compress_worker_error() first;
+// workers throw here instead of exiting the whole process.
+namespace {
+
+thread_local bool worker_active=false;
+thread_local char worker_error_message[256];
+struct CompressWorkerError {};
+
+void copy_text(char* dst, size_t cap, const char* src) {
+  if (dst && cap)
+    snprintf(dst, cap, "%s", src ? src : "compression worker failed");
+}
+
+class WorkerActivation {
+  bool previous;
+public:
+  WorkerActivation(): previous(worker_active) {
+    worker_active=true;
+    worker_error_message[0]=0;
+  }
+  ~WorkerActivation() { worker_active=previous; }
+};
+
+class BlockMT {
+  struct Slot {
+    enum State { FREE, QUEUED, RUNNING, DONE, FAILED };
+    State state;
+    uint64_t seq;
+    StringBuffer input;
+    StringBuffer output;
+    const char* filename;
+    const char* comment;
+    explicit Slot(int bs): state(FREE), seq(0), input(bs),
+        filename(0), comment(0) {
+      // A single write(0,bs) grows to 3*bs because init==bs. These two writes
+      // reserve exactly bs; resize(0) then presents an empty input block.
+      input.write(0,bs-1);
+      input.put(0);
+      input.resize(0);
+    }
+  };
+
+  Reader* in;
+  Writer* out;
+  const char* method;
+  const char* filename;
+  const char* comment;
+  bool dosha1;
+  int bs;
+  int thread_count;
+  std::vector<Slot*> slots;
+  std::vector<std::thread> workers;
+  std::deque<Slot*> ready;
+  std::mutex mutex;
+  std::condition_variable cv;
+  bool stop;
+  bool failed;
+  bool input_done;
+  uint64_t dispatched;
+  uint64_t written;
+  char error_text[256];
+
+  void fail(Slot* slot, const char* msg) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!failed) {
+        failed=true;
+        copy_text(error_text,sizeof error_text,msg);
+        if (slot) slot->state=Slot::FAILED;
+      }
+      ready.clear();
+    }
+    cv.notify_all();
+  }
+
+  void worker_loop() {
+    for (;;) {
+      Slot* slot=0;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        cv.wait(lock,[this]{ return stop || failed || !ready.empty(); });
+        if (stop || failed) return;
+        slot=ready.front();
+        ready.pop_front();
+        slot->state=Slot::RUNNING;
+      }
+      try {
+        compressBlock(&slot->input,&slot->output,method,
+                      slot->filename,slot->comment,dosha1);
+      }
+      catch (const CompressWorkerError&) {
+        fail(slot,worker_error_message);
+        return;
+      }
+      catch (const std::exception& e) {
+        fail(slot,e.what());
+        return;
+      }
+      catch (...) {
+        fail(slot,"unknown compression worker exception");
+        return;
+      }
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stop || failed) return;
+        slot->state=Slot::DONE;
+      }
+      cv.notify_all();
+    }
+  }
+
+  void worker() {
+    WorkerActivation activation;
+    try {
+      worker_loop();
+    }
+    catch (const std::exception& e) {
+      fail(0,e.what());
+    }
+    catch (...) {
+      fail(0,"unknown compression worker exception");
+    }
+  }
+
+  void coordinate() {
+    for (;;) {
+      // Write only the oldest sequence. Later completed slots stay owned by
+      // the coordinator until every preceding block has been written.
+      while (written<dispatched) {
+        Slot* slot=slots[static_cast<size_t>(written%thread_count)];
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          if (failed) return;
+          if (slot->state!=Slot::DONE) break;
+          assert(slot->seq==written);
+        }
+        out->write((const char*)slot->output.data(),(int)slot->output.size());
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          if (failed) return;
+          slot->output.resize(0);
+          slot->input.resize(0);
+          slot->state=Slot::FREE;
+          ++written;
+        }
+        cv.notify_all();
+      }
+
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (failed) return;
+      }
+      if (input_done && written==dispatched) return;
+
+      Slot* slot=0;
+      bool do_read=false;
+      {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!input_done) {
+          slot=slots[static_cast<size_t>(dispatched%thread_count)];
+          do_read=slot->state==Slot::FREE;
+        }
+        if (!do_read) {
+          if (input_done && written==dispatched) return;
+          cv.wait(lock,[this]{
+            if (failed) return true;
+            if (written<dispatched &&
+                slots[static_cast<size_t>(written%thread_count)]->state==Slot::DONE)
+              return true;
+            if (!input_done &&
+                slots[static_cast<size_t>(dispatched%thread_count)]->state==Slot::FREE)
+              return true;
+            return input_done && written==dispatched;
+          });
+          continue;
+        }
+      }
+
+      // A FREE slot is exclusively owned by the coordinator. Reading remains
+      // sequential; a full set of N outstanding slots waits for the oldest.
+      int n=in->read((char*)slot->input.data(),bs);
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (failed) return;
+        if (n<=0) {
+          input_done=true;
+          continue;
+        }
+        assert(n<=bs);
+        slot->input.resize(n);
+        slot->output.resize(0);
+        slot->seq=dispatched;
+        slot->filename=dispatched==0 ? filename : 0;
+        slot->comment=dispatched==0 ? comment : 0;
+        slot->state=Slot::QUEUED;
+        ready.push_back(slot);
+        ++dispatched;
+        assert(dispatched-written<=static_cast<uint64_t>(thread_count));
+      }
+      cv.notify_one();
+    }
+  }
+
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      stop=true;
+    }
+    cv.notify_all();
+    for (size_t i=0; i<workers.size(); ++i)
+      if (workers[i].joinable()) workers[i].join();
+  }
+
+public:
+  BlockMT(Reader* in_, Writer* out_, const char* method_,
+          const char* filename_, const char* comment_, bool dosha1_,
+          int bs_, int threads_):
+      in(in_), out(out_), method(method_), filename(filename_),
+      comment(comment_), dosha1(dosha1_), bs(bs_),
+      thread_count(threads_),
+      stop(false), failed(false), input_done(false), dispatched(0), written(0) {
+    error_text[0]=0;
+  }
+  ~BlockMT() {
+    shutdown();
+    for (size_t i=0; i<slots.size(); ++i) delete slots[i];
+  }
+
+  int run() {
+    try {
+      slots.reserve(thread_count);
+      for (int i=0; i<thread_count; ++i)
+        slots.push_back(new Slot(bs));
+      workers.reserve(thread_count);
+      for (int i=0; i<thread_count; ++i)
+        workers.push_back(std::thread(&BlockMT::worker,this));
+      coordinate();
+    }
+    catch (const std::exception& e) {
+      fail(0,e.what());
+    }
+    catch (...) {
+      fail(0,"unknown compression coordinator exception");
+    }
+    shutdown();
+    return failed ? 1 : 0;
+  }
+
+  const char* error_message() const { return error_text; }
+};
+
+}  // end anonymous namespace
+
+void compress_worker_error(const char* msg) {
+  if (!worker_active) return;
+  copy_text(worker_error_message,sizeof worker_error_message,msg);
+  throw CompressWorkerError();
+}
+
+int compress_mt(Reader* in, Writer* out, const char* method,
+               const char* filename, const char* comment, bool dosha1,
+               int threads, char* error_message,
+               size_t error_message_size) {
 
   // Get block size
   int bs=4;
@@ -3028,7 +3295,16 @@ void compress(Reader* in, Writer* out, const char* method,
   }
   bs=(0x100000<<bs)-4096;
 
-  // Compress in blocks
+  if (threads>1 && in) {
+    BlockMT mt(in,out,method,filename,comment,dosha1,bs,threads);
+    int rc=mt.run();
+    if (rc) copy_text(error_message,error_message_size,mt.error_message());
+    return rc;
+  }
+
+  // Compress in blocks. This is exactly the original sequential compress()
+  // path: the default -j1 and the compress() wrapper never allocate worker
+  // slots or buffer a compressed block in memory.
   StringBuffer sb(bs);
   sb.write(0, bs);
   int n=0;
@@ -3039,6 +3315,12 @@ void compress(Reader* in, Writer* out, const char* method,
     comment=0;
     sb.resize(0);
   }
+  return 0;
+}
+
+void compress(Reader* in, Writer* out, const char* method,
+              const char* filename, const char* comment, bool dosha1) {
+  (void)compress_mt(in,out,method,filename,comment,dosha1,1,0,0);
 }
 
 //////////////////////// ZPAQL::assemble() ////////////////////

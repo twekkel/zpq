@@ -3,12 +3,13 @@
 ```
 zpq 0.9.1 (libzpaq) compressor
 
-Usage: zpq [-cCdfhklLnNqRStvV] [-m METHOD] [file ...]
+Usage: zpq [-cCdfhjklLnNqRStvV] [-j N] [-m METHOD] [file ...]
   -c, --stdout       write to stdout, keep input files
   -C, --no-checksum  disable checksums
   -d, --decompress   decompress
   -f, --force        overwrite output files, allow terminal I/O
   -h, --help         show this help
+  -j, --jobs=N       compress with N block workers (default 1)
   -k, --keep         keep input files
   -l, --list         list archive contents
   -L, --license      display software license
@@ -93,6 +94,19 @@ fb0/1 produced 61,364 bytes versus 61,354 for fb4/5). Method fields that
 would overflow int (block sizes, component parameters, digit-method fields)
 are rejected as `method argument too large` instead of wrapping, and unknown
 method type characters are rejected as `unsupported method type`.
+
+## Block-level compression workers
+
+`-jN` / `--jobs=N` compresses independent blocks with N workers (N >= 1,
+default 1). Read modes (`-d`, `-t`, `-l`) reject N > 1. At most N blocks are
+in flight; when all slots are occupied, input stops until the oldest block is
+written. Blocks are never repartitioned, transforms within a block remain
+sequential, and write-back is ordered, so `-j1` and `-jN` produce
+byte-identical archives.
+
+N is a slot bound, not a memory-byte budget. Input/output buffers and
+model/transform memory scale with N, block size, and method; choose N for the
+available RAM.
 
 ## Building
 

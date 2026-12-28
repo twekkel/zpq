@@ -1504,6 +1504,22 @@ public:
 void compress(Reader* in, Writer* out, const char* method,
      const char* filename=0, const char* comment=0, bool dosha1=true);
 
+// zpq-local: block-level compression workers. threads<=1 uses the original
+// sequential loop. For threads>1, at most threads blocks are in flight and
+// completed blocks are written in input order, so archives are byte-identical
+// for any thread count. Returns 0 on success, or 1 after a worker/coordinator
+// error has been joined and copied to error_message when that buffer is
+// non-NULL. The application error() callback must call compress_worker_error()
+// first so worker failures propagate instead of exiting the process.
+int compress_mt(Reader* in, Writer* out, const char* method,
+     const char* filename, const char* comment, bool dosha1,
+     int threads, char* error_message, size_t error_message_size);
+
+// zpq-local: called by the application error() callback before its own error
+// handling. Inside a compression worker this throws back to the coordinator;
+// on the main thread it returns and error() proceeds as before.
+void compress_worker_error(const char* msg);
+
 // Same as compress() but output is 1 block, ignoring block size parameter.
 void compressBlock(StringBuffer* in, Writer* out, const char* method,
      const char* filename=0, const char* comment=0, bool dosha1=true);

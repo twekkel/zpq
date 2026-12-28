@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <getopt.h>
 #include <unistd.h>
@@ -69,6 +70,9 @@ static const char *partial_output = NULL;
 /* libzpaq calls this on internal errors; zpaq.cpp defines its own */
 namespace libzpaq {
 void error(const char* msg) {
+  /* MT workers throw to their coordinator; only the main thread prints,
+   * unlinks, and exits here. */
+  compress_worker_error(msg);
   fprintf(stderr, "zpq: libzpaq: %s\n", msg);
   if (partial_output) unlink(partial_output);
   exit(1);
@@ -106,6 +110,7 @@ static const char *progname = "zpq";
 static struct {
   bool decompress, dosha1 = true, force, keep, list, noname,
        quiet, recover, test, tostdout, verbose;
+  int jobs = 1;
   const char *suffix = SUFFIX;
 } opt;
 
@@ -178,12 +183,13 @@ static void usage(FILE *f) {
   fprintf(f,
     "%s %s (libzpaq) compressor\n"
     "\n"
-    "Usage: %s [-cCdfhklLnNqRStvV] [-m METHOD] [file ...]\n"
+    "Usage: %s [-cCdfhjklLnNqRStvV] [-j N] [-m METHOD] [file ...]\n"
     "  -c, --stdout       write to stdout, keep input files\n"
     "  -C, --no-checksum  disable checksums\n"
     "  -d, --decompress   decompress\n"
     "  -f, --force        overwrite output files, allow terminal I/O\n"
     "  -h, --help         show this help\n"
+    "  -j, --jobs=N       compress with N block workers (default 1)\n"
     "  -k, --keep         keep input files\n"
     "  -l, --list         list archive contents\n"
     "  -L, --license      display software license\n"
@@ -426,7 +432,12 @@ static int process(const char *in, const char *out, const char *method_arg) {
       const char *slash = strrchr(in, '/');
       base = slash ? slash + 1 : in;
     }
-    libzpaq::compress(&r, &w, method, base, "", opt.dosha1);
+    char mt_error[256];
+    if (libzpaq::compress_mt(&r, &w, method, base, "", opt.dosha1,
+                             opt.jobs, mt_error, sizeof mt_error)) {
+      fprintf(stderr, "%s: libzpaq: %s\n", progname, mt_error);
+      rc = 1;
+    }
   }
 
   long long isize = -1;
@@ -483,6 +494,7 @@ int main(int argc, char **argv) {
     {"decompress",  no_argument,       0, 'd'},
     {"force",       no_argument,       0, 'f'},
     {"help",        no_argument,       0, 'h'},
+    {"jobs",        required_argument, 0, 'j'},
     {"keep",        no_argument,       0, 'k'},
     {"license",     no_argument,       0, 'L'},
     {"list",        no_argument,       0, 'l'},
@@ -503,13 +515,28 @@ int main(int argc, char **argv) {
   };
 
   int o;
-  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqRS:tvV", lopts, NULL)) != -1) {
+  while ((o = getopt_long(argc, argv, "cCdfhj:klLm:nNqRS:tvV", lopts, NULL)) != -1) {
     switch (o) {
       case 'c': opt.tostdout = true;   break;
       case 'C': opt.dosha1 = false;    break;
       case 'd': opt.decompress = true; break;
       case 'f': opt.force = true;      break;
       case 'h': usage(stdout);         return 0;
+      case 'j': {
+        const char *p = optarg;
+        while (*p >= '0' && *p <= '9') ++p;
+        char *end = NULL;
+        errno = 0;
+        unsigned long value = strtoul(optarg, &end, 10);
+        if (!*optarg || *p || *end || errno == ERANGE ||
+            value < 1 || value > INT_MAX) {
+          fprintf(stderr, "%s: invalid -j value '%s' (expected integer >= 1)\n",
+                  progname, optarg);
+          return 1;
+        }
+        opt.jobs = (int)value;
+        break;
+      }
       case 'k': opt.keep = true;       break;
       case 'l': opt.list = true;       break;
       case 'L': printf("%s %s\n%s\n\n%s", progname, ZPQ_VERSION, ZPQ_LICENSE, ZPQ_CREDITS); return 0;
@@ -526,6 +553,11 @@ int main(int argc, char **argv) {
     }
   }
   if (!*opt.suffix) { fprintf(stderr, "%s: empty suffix\n", progname); return 1; }
+  if (opt.jobs > 1 && (opt.decompress || opt.list || opt.test)) {
+    fprintf(stderr, "%s: -j%d is supported for compression only\n",
+            progname, opt.jobs);
+    return 1;
+  }
 
 #ifdef ZPQ_CHECK_AVX2
   if (!detectAVX2()) {
