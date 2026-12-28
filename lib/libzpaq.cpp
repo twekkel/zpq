@@ -35,9 +35,7 @@ See libzpaq.h for additional documentation.
 #include <stdio.h>
 
 // zpq-local: lxf pre-transform (public domain, see ../lxf.h). Transform id 13
-// (the former GPL-3 WBPE) is retired and remains reserved so all later
-// method ids stay stable; its archives still decode via the ZPAQL pcomp
-// carried in each block header.
+// is reserved and rejected so method ids stay stable.
 #include "../lxf.h"
 
 #ifdef unix
@@ -3303,7 +3301,7 @@ int compress_mt(Reader* in, Writer* out, const char* method,
   }
 
   // Compress in blocks. This is exactly the original sequential compress()
-  // path: the default -j1 and the compress() wrapper never allocate worker
+  // path: the default -T1 and the compress() wrapper never allocate worker
   // slots or buffer a compressed block in memory.
   StringBuffer sb(bs);
   sb.write(0, bs);
@@ -5684,8 +5682,6 @@ LZMA::LZMA(StringBuffer& inbuf, int args[], const unsigned* sap):
   assert(dictSize>=size_t(0x10000)); // 64kb
   n0=n;
   fail=false;
-  /*int lplc=(1<<(lc+lp));
-  printf("Level: %d Dict: %x Parms: lc %d lp %d pb %d  fb %d state %dkb. Exe %d, WBPE %d\n",level,dictSize,lc,lp,pb,fb,(4+lplc+lplc/2),args[2]&1,args[2]&2);*/
   // e8e9 transform
   if (args[2]&1) e8e9(inbuf.data(), n);
   CompressLZMA();
@@ -5733,8 +5729,8 @@ std::string makeConfig(const char* method, int args[]) {
   assert(method);
   const char type=method[0];
   // zpq-local (hardening): unknown method type characters are errors, not
-  // silent fallthrough into the ordinary grammar (formerly an assert that
-  // release builds compiled out, so "q4,0" produced a store-like archive).
+  // silent fallthrough into the ordinary grammar ("q4,0" would otherwise
+  // produce a store-like archive).
   if (type!='x' && type!='s' && type!='0' && type!='i')
     error("unsupported method type");
 
@@ -5783,7 +5779,7 @@ std::string makeConfig(const char* method, int args[]) {
   const bool dotext = args[1] == 10;
   const bool dobmp8 = args[1] == 11;
   const bool dopgm = args[1] == 12;
-  // Id 13 is retired and remains reserved so all later method ids stay stable.
+  // Id 13 is reserved and rejected so method ids stay stable.
   if (args[1]==13) error("Unsupported method");
   const bool dolxf = args[1] == 15;  // zpq-local: lxf pre-transform
   const bool lzma = args[1] == 14;
@@ -5791,8 +5787,8 @@ std::string makeConfig(const char* method, int args[]) {
   if (lzma) {
       level=5;
       // zpq-local (hardening): strict parameter ranges; out-of-range values
-      // are errors, not silent clamps (formerly L>9->5, lc>9->3, lp>4->0,
-      // pb>4->2, fb>273->32). fb 0..4 deliberately remains the documented SDK
+      // are errors, not the silent clamps of upstream zpaqf (L>9->5,
+      // lc>9->3, lp>4->0, pb>4->2, fb>273->32). fb 0..4 deliberately remains the documented SDK
       // path that clamps fast bytes to 5 (see the LZMA constructor note and
       // README). Block limit: the generated pcomp pm is args[0]+21, which
       // reaches 32 at args[0]=11, and stock zpaq v7.15 mis-decodes pm=32
@@ -5804,8 +5800,7 @@ std::string makeConfig(const char* method, int args[]) {
       if (args[4]>4 || args[4]<0) error("invalid LZMA lp");
       if (args[5]>4 || args[5]<0) error("invalid LZMA pb");
       if (args[6]>273 || args[6]<0) error("invalid LZMA fb");
-      // zpq-local (WBPE removal): filter 0 (none) or 1 (E8E9) only; the
-      // former value 2 (WBPE) is retired.
+      // zpq-local: filter 0 (none) or 1 (E8E9) only; other values are errors.
       if (args[7]<0 || args[7]>1)
         error("Unsupported LZMA filter");
       args[2]=args[2]*4+args[7]; // level*4+filter
@@ -5841,9 +5836,9 @@ std::string makeConfig(const char* method, int args[]) {
       "    k         r[18]\n"
       "    offset    r[19]\n"
       "    pos       r[20]\n"
-      "    out       r[21] unused or wbpe\n"
+      "    out       r[21] unused\n"
       "    max size  r[22]\n"
-      "    dict size r[23] or wbpe dict start pos\n"
+      "    dict size r[23]\n"
       "    hdr state r[24]\n"
       "    mask16    r[25]  0xffff for probability\n"
       "    val1      r[26]  1846\n"
@@ -5857,8 +5852,8 @@ std::string makeConfig(const char* method, int args[]) {
       "    p3        r[34]  prob *\n"
       "    dict      r[35]  size / compressed data start - unused\n"
       "    cdata     r[36]  compressed data pos\n"
-      "              r[37]  WBPE\n"
-      "              r[38]  WBPE\n"
+      "              r[37]  unused\n"
+      "              r[38]  lzma init byte\n"
       ")\n"*/
       "    *c=a c++ \n"
       "    d=a\n"
@@ -5901,7 +5896,7 @@ std::string makeConfig(const char* method, int args[]) {
       "                    r=a 22                          (-1 if stream has EOF)\n"
       "                    a=c a+= 4 c=a\n"
       /*"\n"*/
-      "                    a=0 c++ a=*c r=a 38             (flag 0 - LZMA | WBPE+LZMA, 1 - LZMA if WBPE failed )\n"
+      "                    a=0 c++ a=*c r=a 38             (lzma init byte; values > 1 fail)\n"
       "                    a> 1 if                 \n"
       "                        a= 3 r=a 24                 (fail)\n"
       "                        halt\n"
@@ -6334,10 +6329,10 @@ std::string makeConfig(const char* method, int args[]) {
       "end";
   } else if (dolxf) {
   level=4;
-  // zpq-local: lxf pre-transform (id 15). The header mirrors the lxf branch's
-  // stage generator: ph is the decoder hash table log+1, pm the ring window
-  // log. The token model continues in the method string's CM grammar
-  // (lxf_chain() for the auto-selected form).
+  // zpq-local: lxf pre-transform (id 15). The header: ph is the decoder
+  // hash table log+1, pm the ring window log. The token model continues
+  // in the method string's CM grammar (lxf_chain() for the auto-selected
+  // form).
   LxfParams lp=lxf_params(args);
     hdr="comp 9 16 "+itos(lp.H+1)+" "+itos(lp.W)+" ";
     pcomp="pcomp lxf ;\n"+lxf_pcomp(lp)+"end\n";
@@ -7480,8 +7475,8 @@ std::string makeConfig(const char* method, int args[]) {
 
 }
 
-// zpq-local: encode one block with lxf into dst (the token stream), the same
-// adapter as the lxf branch. Returns 0 on success, 1 if the tokens do not
+// zpq-local: encode one block with lxf into dst (the token stream).
+// Returns 0 on success, 1 if the tokens do not
 // shrink the input (the caller selects its fallback method), 2 if the
 // encoder's output bound was exceeded.
 static int lxf_stage_encode_params(StringBuffer* src, StringBuffer* dst,
@@ -7512,10 +7507,8 @@ static int lxf_stage_encode(StringBuffer* src, StringBuffer* dst,
 
 // zpq-local (composites): lxf -> LZ77 (id 16) and lxf -> LZMA (id 17)
 // method forms, config generation, and the auto-selection viability gate.
-// Config generation is the string surgery from the lxf branch's early
-// history (proven byte-identical to its later composer by that branch's
-// own gates); auto-selection policy constants are inlined below (the lxf
-// branch keeps them in selector.h).
+// Config generation composes the base config and pcomp by direct string
+// surgery; auto-selection policy constants are inlined below.
 static const int LXF_SCORE_MAX = 25;             /* sample token ratio gate */
 static const size_t LXF_SAMPLE_MAX = 64*1024;    /* bytes scored per block */
 static const size_t LXF_COMPOSITE_MIN_BLOCK = 32*1024; /* amortize decoders */

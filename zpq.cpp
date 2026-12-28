@@ -90,11 +90,10 @@ void error(const char* msg) {
  * is sniffed from the input by sniff_type():
  * 1 = text, 2 = x86 exe (enables the E8E9 filter), 0 = binary.
  * info is 255 for text (zpaqf's saturated-counter value) and 0 for
- * binary/exe. Levels 0-2 are unaffected (same model branch in
- * libzpaq's digit-method expansion); levels 3-5 improve substantially
- * and match/beat zpaqf's own levels. A full "x..." config or an
- * explicit digit method with
- * args passes through unchanged. */
+ * binary/exe. Levels 0-2 are unaffected (same model branch in libzpaq's
+ * digit-method expansion); levels 3-5 improve substantially and match/beat
+ * zpaqf's own levels. A full "x..." config or an explicit digit method
+ * with args passes through unchanged. */
 static const char *norm_method(const char *m, int t) {
   static char buf[24];
   if (m[0] >= '0' && m[0] <= '5' && m[1] == 0) {
@@ -110,7 +109,7 @@ static const char *progname = "zpq";
 static struct {
   bool decompress, dosha1 = true, force, keep, list, noname,
        quiet, recover, test, tostdout, verbose;
-  int jobs = 1;
+  int threads = 1;
   const char *suffix = SUFFIX;
 } opt;
 
@@ -183,13 +182,12 @@ static void usage(FILE *f) {
   fprintf(f,
     "%s %s (libzpaq) compressor\n"
     "\n"
-    "Usage: %s [-cCdfhjklLnNqRStvV] [-j N] [-m METHOD] [file ...]\n"
+    "Usage: %s [-cCdfhklLnNqRStvV] [-T N] [-m METHOD] [file ...]\n"
     "  -c, --stdout       write to stdout, keep input files\n"
     "  -C, --no-checksum  disable checksums\n"
     "  -d, --decompress   decompress\n"
     "  -f, --force        overwrite output files, allow terminal I/O\n"
     "  -h, --help         show this help\n"
-    "  -j, --jobs=N       compress with N block workers (default 1)\n"
     "  -k, --keep         keep input files\n"
     "  -l, --list         list archive contents\n"
     "  -L, --license      display software license\n"
@@ -201,6 +199,8 @@ static void usage(FILE *f) {
     "  -R, --recover      continue after checksum errors\n"
     "  -S, --suffix=SUF   set archive suffix (default .zpq)\n"
     "  -t, --test         test archive integrity (SHA-1)\n"
+    "  -T, --threads=N    compress with N block workers; 0 = all cores\n"
+    "                     (default 1)\n"
     "  -v, --verbose      verbose mode\n"
     "  -V, --version      display version number\n"
     "\n"
@@ -434,7 +434,7 @@ static int process(const char *in, const char *out, const char *method_arg) {
     }
     char mt_error[256];
     if (libzpaq::compress_mt(&r, &w, method, base, "", opt.dosha1,
-                             opt.jobs, mt_error, sizeof mt_error)) {
+                             opt.threads, mt_error, sizeof mt_error)) {
       fprintf(stderr, "%s: libzpaq: %s\n", progname, mt_error);
       rc = 1;
     }
@@ -494,7 +494,6 @@ int main(int argc, char **argv) {
     {"decompress",  no_argument,       0, 'd'},
     {"force",       no_argument,       0, 'f'},
     {"help",        no_argument,       0, 'h'},
-    {"jobs",        required_argument, 0, 'j'},
     {"keep",        no_argument,       0, 'k'},
     {"license",     no_argument,       0, 'L'},
     {"list",        no_argument,       0, 'l'},
@@ -506,6 +505,7 @@ int main(int argc, char **argv) {
     {"stdout",      no_argument,       0, 'c'},
     {"suffix",      required_argument, 0, 'S'},
     {"test",        no_argument,       0, 't'},
+    {"threads",     required_argument, 0, 'T'},
     {"to-stdout",   no_argument,       0, 'c'},
     {"uncompress",  no_argument,       0, 'd'},
     {"verbose",     no_argument,       0, 'v'},
@@ -515,28 +515,13 @@ int main(int argc, char **argv) {
   };
 
   int o;
-  while ((o = getopt_long(argc, argv, "cCdfhj:klLm:nNqRS:tvV", lopts, NULL)) != -1) {
+  while ((o = getopt_long(argc, argv, "cCdfhklLm:nNqRS:tT:vV", lopts, NULL)) != -1) {
     switch (o) {
       case 'c': opt.tostdout = true;   break;
       case 'C': opt.dosha1 = false;    break;
       case 'd': opt.decompress = true; break;
       case 'f': opt.force = true;      break;
       case 'h': usage(stdout);         return 0;
-      case 'j': {
-        const char *p = optarg;
-        while (*p >= '0' && *p <= '9') ++p;
-        char *end = NULL;
-        errno = 0;
-        unsigned long value = strtoul(optarg, &end, 10);
-        if (!*optarg || *p || *end || errno == ERANGE ||
-            value < 1 || value > INT_MAX) {
-          fprintf(stderr, "%s: invalid -j value '%s' (expected integer >= 1)\n",
-                  progname, optarg);
-          return 1;
-        }
-        opt.jobs = (int)value;
-        break;
-      }
       case 'k': opt.keep = true;       break;
       case 'l': opt.list = true;       break;
       case 'L': printf("%s %s\n%s\n\n%s", progname, ZPQ_VERSION, ZPQ_LICENSE, ZPQ_CREDITS); return 0;
@@ -547,15 +532,35 @@ int main(int argc, char **argv) {
       case 'R': opt.recover = true;    break;
       case 'S': opt.suffix = optarg;   break;
       case 't': opt.test = true;       break;
+      case 'T': {
+        const char *p = optarg;
+        while (*p >= '0' && *p <= '9') ++p;
+        char *end = NULL;
+        errno = 0;
+        unsigned long value = strtoul(optarg, &end, 10);
+        if (!*optarg || *p || *end || errno == ERANGE || value > INT_MAX) {
+          fprintf(stderr, "%s: invalid -T value '%s' (expected integer >= 0)\n",
+                  progname, optarg);
+          return 1;
+        }
+        if (value == 0) {  /* -T0: one worker per available core */
+          long n = sysconf(_SC_NPROCESSORS_ONLN);
+          if (n < 1) n = 1;
+          if (n > INT_MAX) n = INT_MAX;
+          value = (unsigned long)n;
+        }
+        opt.threads = (int)value;
+        break;
+      }
       case 'v': opt.verbose = true;    break;
       case 'V': printf("%s %s\n", progname, ZPQ_VERSION); return 0;
       default:  usage(stderr); return 1;
     }
   }
   if (!*opt.suffix) { fprintf(stderr, "%s: empty suffix\n", progname); return 1; }
-  if (opt.jobs > 1 && (opt.decompress || opt.list || opt.test)) {
-    fprintf(stderr, "%s: -j%d is supported for compression only\n",
-            progname, opt.jobs);
+  if (opt.threads > 1 && (opt.decompress || opt.list || opt.test)) {
+    fprintf(stderr, "%s: -T%d is supported for compression only\n",
+            progname, opt.threads);
     return 1;
   }
 

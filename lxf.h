@@ -81,10 +81,9 @@ static inline LxfParams lxf_cap_window(LxfParams p, size_t n) {
 
 
 
-/* Auto-lxf request forms (ported from the lxf branch; policy bounds are
- * inlined here - the lxf branch keeps them in selector.h):
- * bare digit levels '1'..'3' and the trailing-'l' marker on an expanded
- * digit method request per-block lxf consideration. */
+/* Auto-lxf request forms (policy bounds inlined here): bare digit levels
+ * '1'..'3' and the trailing-'l' marker on an expanded digit method request
+ * per-block lxf consideration. */
 #define LXF_AUTO_SUFFIX "l"
 
 static inline bool lxf_auto_level(char level) {
