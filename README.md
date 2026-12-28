@@ -51,9 +51,9 @@ zpq -m "x6,14,9,3,0,2,273,1,0" app.bin   # LZMA-9 + E8E9 (x86 code)
 
 For text-classified input, levels 1..3 automatically consider lxf per block
 and keep it only when it wins (typically 0.3-3% on system logs, measured on
-42 of them); a trailing
-`l` on an expanded digit method requests the same with a fixed content type.
-Transform id 13 is reserved.
+42 of them); level 4 does the same for blocks >= 4 MiB (below that the
+native CM wins; mid-size real logs may lose up to ~0.6% while LZP-friendly
+data gains ~3x). Transform id 13 is reserved.
 
 ## Threading
 

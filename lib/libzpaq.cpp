@@ -7513,6 +7513,11 @@ static const int LXF_SCORE_MAX = 25;             /* sample token ratio gate */
 static const size_t LXF_SAMPLE_MAX = 64*1024;    /* bytes scored per block */
 static const size_t LXF_COMPOSITE_MIN_BLOCK = 32*1024; /* amortize decoders */
 static const int LXF_COMPOSITE_SECOND_MAX = 99;  /* token rescan ratio cap */
+/* zpq-local: level 4 auto-lxf block-size floor (user choice: 4 MiB).
+ * Above it the lxf+CM alternative wins big on LZP-friendly data and loses
+ * at most ~0.6% on real logs (measured); below it the native level-4 CM
+ * wins (37 of 42 small logs) and the big.log crossover sits near 1 MiB. */
+static const size_t LXF_L4_MIN_BLOCK = 4*1024*1024;
 
 struct LxfLz77Method {
   int blockLog;
@@ -7776,14 +7781,13 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
 
   // zpq-local (auto-lxf): eligibility for this block. Bare level digits
   // arrive expanded by the frontend (zpq.cpp norm_method), so any digit
-  // method of level 1..3 carries the frontend's content type; the trailing
-  // 'l' marker form ("...255l") keeps a user-fixed type. The sample token
-  // ratio is scored per block on the first 64 KiB.
+  // method of level 1..3 carries the frontend's content type; level 4 is
+  // offered for blocks >= LXF_L4_MIN_BLOCK; levels 0 and 5+ never are.
+  // The sample token ratio is scored per block on the first 64 KiB.
   const int level_digit = isdigit(method[0]) ? method[0]-'0' : -1;
-  const bool marker_lxf = lxf_auto_requested(method.c_str());
-  if (marker_lxf) method.erase(method.size()-1);
-  const bool allow_lxf = marker_lxf ||
-      (level_digit>=1 && level_digit<=3 && isdigit(method[0]));
+  const bool allow_lxf = isdigit(method[0]) &&
+      ((level_digit>=1 && level_digit<=3) ||
+       (level_digit==4 && n>=LXF_L4_MIN_BLOCK));
   int lxf_score=101;
   if (allow_lxf && (type&1))
     lxf_score=lxf_score_sample(in->data(),
@@ -8183,13 +8187,16 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
   // zpq-local (auto-lxf): select the composite only after the ordinary
   // zpaqf selector has expanded. Keep that exact method as the encoder-side
   // fallback. Filter-free LZMA bases at level 3 take lxf+LZMA (17), LZ77
-  // bases take lxf+LZ77 (16), other level-3 bases take lxf+CM (15).
+  // bases take lxf+LZ77 (16), other level-3 bases take lxf+CM (15). Level 4
+  // takes lxf+CM for blocks >= LXF_L4_MIN_BLOCK (4 MiB; measured 2.9-3.8x
+  // smaller on LZP-friendly logs, <=0.6% larger on real mid-size logs,
+  // native wins on small blocks - hence the floor).
   std::string normal_method;
   if (use_lxf) {
     normal_method=method;
     int probe[9]={0};
     makeConfig(normal_method.c_str(), probe);
-    if (probe[0]==arg0 && level_digit==3) {
+    if (probe[0]==arg0 && (level_digit==3 || level_digit==4)) {
       if (probe[1]==14 && probe[7]==0)
         method=lxf_auto_composite_method(17, arg0, n, normal_method);
       else

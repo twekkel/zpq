@@ -81,21 +81,6 @@ static inline LxfParams lxf_cap_window(LxfParams p, size_t n) {
 
 
 
-/* Auto-lxf request forms (policy bounds inlined here): bare digit levels
- * '1'..'3' and the trailing-'l' marker on an expanded digit method request
- * per-block lxf consideration. */
-#define LXF_AUTO_SUFFIX "l"
-
-static inline bool lxf_auto_level(char level) {
-  return level >= '1' && level <= '3';
-}
-
-static inline bool lxf_auto_requested(const char *method) {
-  size_t n = method ? strlen(method) : 0;
-  return n > 1 && lxf_auto_level(method[0]) &&
-         method[n - 1] == LXF_AUTO_SUFFIX[0];
-}
-
 /* Build an auto-selected method prefix. All zero args select the normal lxf
  * defaults; only W is adapted to the actual block size. */
 static inline std::string lxf_auto_prefix(int transform, int blockLog, size_t n) {
