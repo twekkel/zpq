@@ -5751,10 +5751,10 @@ LZMA::LZMA(StringBuffer& inbuf, int args[], const unsigned* sap):
     lc(args[3]),lp(args[4]),pb(args[5]),fb(args[6]),wpfail(false) {
   assert(args[0]>=0 && args[0]<=11);
   assert(level>=0  && level<=9);
-  assert(lc>=0  && lc<=8);
+  // zpq-local: leave constructor lc/fb checks to the SDK after the store return.
   assert(lp>=0  && lp<=4);
   assert(pb>=0  && pb<=4);
-  assert(fb>=5 && fb<=273);
+
   assert(n<=(1u<<20<<args[0]));
   assert(dictSize>=size_t(0x10000)); // 64kb
   n0=n;
@@ -5836,7 +5836,11 @@ void LZMA::CompressLZMA() {
 std::string makeConfig(const char* method, int args[]) {
   assert(method);
   const char type=method[0];
-  assert(type=='x' || type=='s' || type=='0' || type=='i');
+  // zpq-local (hardening): unknown method type characters are errors, not
+  // silent fallthrough into the ordinary grammar (formerly an assert that
+  // release builds compiled out, so "q4,0" produced a store-like archive).
+  if (type!='x' && type!='s' && type!='0' && type!='i')
+    error("unsupported method type");
 
   // Read "{x|s|i|0}N1,N2...N9" into args[0..8] ($1..$9)
   args[0]=0;  // log block size in MiB
@@ -5850,12 +5854,25 @@ std::string makeConfig(const char* method, int args[]) {
   args[8]=0;  // not used
   if (isdigit(*++method)) args[0]=0;
   for (int i=0; i<9 && (isdigit(*method) || *method==',' || *method=='.');) {
-    if (isdigit(*method))
+    if (isdigit(*method)) {
+      // zpq-local (hardening): reject digit fields that would overflow int
+      // instead of wrapping ("x4294967296" used to wrap args[0] to 0).
+      if (args[i]>(2147483647-(*method-'0'))/10)
+        error("method argument too large");
       args[i]=args[i]*10+*method-'0';
+    }
     else if (++i<9)
       args[i]=0;
     ++method;
   }
+
+  // zpq-local: args[0] is log2 of the block size in MiB and must be 0..11.
+  // The block reader already caps at 11, but this parser keeps the raw field
+  // value, so x12/x99 stayed unclamped: the LZMA generator writes
+  // pm=args[0]+21 into the block header (x12 -> "M too big" in every ZPAQ
+  // reader, x99 -> OOM) and the LZMA reader preallocates a
+  // 1<<(args[0]+20) dictionary. Reject clearly.
+  if (args[0]>11) error("invalid block size");
 
   // "0..." = No compression
   if (type=='0')
@@ -5877,11 +5894,22 @@ std::string makeConfig(const char* method, int args[]) {
 
   if (lzma) {
       level=5;
-      if (args[2]>9 || args[2]<0) args[2]=5;    // LZMA level
-      if (args[3]>9 || args[3]<0) args[3]=3;    // lc 0-8
-      if (args[4]>4 || args[4]<0) args[4]=0;    // lp 0-4
-      if (args[5]>4 || args[5]<0) args[5]=2;    // pb 0-4
-      if (args[6]>273 || args[6]<0) args[6]=32; // fb 5-273
+      // zpq-local (hardening): strict parameter ranges; out-of-range values
+      // are errors, not silent clamps (formerly L>9->5, lc>9->3, lp>4->0,
+      // pb>4->2, fb>273->32). fb 0..4 deliberately remains the documented SDK
+      // path that clamps fast bytes to 5 (see the LZMA constructor note and
+      // README). Block limit: the generated pcomp pm is args[0]+21, which
+      // reaches 32 at args[0]=11, and stock zpaq v7.15 mis-decodes pm=32
+      // LZMA archives (segment checksum failures, measured), so blocks above
+      // 2^10 MiB are rejected. WBPE (id 13) keeps the full 0..11 range: its
+      // model does not scale pm with the block and its x11 archives extract
+      // fine in stock zpaq (measured).
+      if (args[0]>10) error("LZMA block size must be 0..10");
+      if (args[2]>9 || args[2]<0) error("invalid LZMA level");
+      if (args[3]>8 || args[3]<0) error("invalid LZMA lc");
+      if (args[4]>4 || args[4]<0) error("invalid LZMA lp");
+      if (args[5]>4 || args[5]<0) error("invalid LZMA pb");
+      if (args[6]>273 || args[6]<0) error("invalid LZMA fb");
 #ifdef GPL
       if (args[7]>2 )               args[7]=0;  // doe8|wbpe
 #else
@@ -7431,8 +7459,14 @@ std::string makeConfig(const char* method, int args[]) {
     if (isdigit(*method)) {
       v.push_back(*method++-'0');
       while (isdigit(*method) || *method==',' || *method=='.') {
-        if (isdigit(*method))
+        if (isdigit(*method)) {
+          // zpq-local (hardening): reject digit fields that would overflow
+          // int instead of wrapping, same rule as the args[] parse above
+          // ("x0c4294967296i1" used to wrap a component field to 0).
+          if (v.back()>(2147483647-(*method-'0'))/10)
+            error("method argument too large");
           v.back()=v.back()*10+*method++-'0';
+        }
         else {
           v.push_back(0);
           ++method;
@@ -7705,7 +7739,13 @@ void compressBlock(StringBuffer* in, Writer* out, const char* method_,
     int commas=0, arg[6]={0};
     for (int i=1; i<int(method.size()) && commas<6; ++i) {
       if (method[i]==',' || method[i]=='.') ++commas;
-      else if (isdigit(method[i])) arg[commas]=arg[commas]*10+method[i]-'0';
+      else if (isdigit(method[i])) {
+        // zpq-local (hardening): reject digit fields that would overflow
+        // int instead of wrapping (same rule as makeConfig's args[] parse).
+        if (arg[commas]>(2147483647-(method[i]-'0'))/10)
+          error("method argument too large");
+        arg[commas]=arg[commas]*10+method[i]-'0';
+      }
     }
     if (commas==0) type=512;
     else {

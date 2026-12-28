@@ -46,6 +46,26 @@ zpq -m "x6,14,5,3,0,2,32,0,0" big.log      # LZMA-5, no filter
 L = LZMA level 0..9, lc/lp/pb = 0..8/0..4/0..4, fb = 5..273,
 F = 0 none / 1 E8E9 / 2 WBPE, G = WBPE capital transform 0/1.
 
+The block-size argument N is 0..11 for **every** `x...` method: values above
+11 are rejected as `invalid block size` (the block reader caps at 2^11 MiB;
+before this check larger N silently wrote oversized memory declarations into
+the block header — `x12` LZMA archives failed stock zpaq with "M too big").
+For LZMA methods (`x...,14,...`) N is further limited to 0..10: the generated
+decoder declares pm=N+21, and stock zpaq v7.15 mis-decodes the pm=32 form
+(N=11) — zpq's own extraction still round-trips, but the archive is not
+portable. WBPE methods (`x...,13,...`) keep the full 0..11 range (their model
+does not scale pm with the block; `x11,13` archives extract fine in stock
+zpaq, measured).
+
+Out-of-range LZMA parameters are parse errors (`invalid LZMA level/lc/lp/pb/fb`),
+not silent clamps. Exception: `fb 0..4` is accepted and clamps fast bytes to 5
+inside the SDK — it is not necessarily identical to `fb5` because the match
+finder's cut value derives from the original `fb` (measured on binary.bin:
+fb0/1 produced 61,364 bytes versus 61,354 for fb4/5). Method fields that
+would overflow int (block sizes, component parameters, digit-method fields)
+are rejected as `method argument too large` instead of wrapping, and unknown
+method type characters are rejected as `unsupported method type`.
+
 ## Building
 
 ```
